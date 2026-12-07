@@ -3215,6 +3215,9 @@ if loadConfig() then
 	pushLog("Config loaded: " .. getConfigFileName())
 end
 
+-- Keep the respawn-return invisibility skill enabled even if an older config saved it OFF.
+CONFIG.INVISIBILITY = true
+
 if CONFIG.AUTO_EXECUTE_ENABLED then
 	tryQueueAutoExecute()
 end
@@ -3244,6 +3247,16 @@ local gui = makeInstance("ScreenGui", {
 	ResetOnSpawn = false,
 	IgnoreGuiInset = true,
 }, playerGui)
+
+gui.Destroying:Connect(function()
+	local preview = genv.RYU_HUB_HOP_RADIUS_PREVIEW
+	if preview and preview.Parent then
+		pcall(function() preview:Destroy() end)
+	end
+	if genv.RYU_HUB_HOP_RADIUS_PREVIEW == preview then
+		genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
+	end
+end)
 
 local fpsLbl = makeInstance("TextLabel", {
 	Name = "FPSOverlay",
@@ -8923,12 +8936,54 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(14, 31),
 	Size = UDim2.new(1, -28, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs",
+	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | Live 3D preview",
 	TextColor3 = C.sub,
 	TextSize = 10,
 	Font = Enum.Font.Gotham,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, hopCard)
+
+-- The nearby-player check uses Vector3.Magnitude, so its boundary is a true 3D sphere.
+-- Show that same radius around the local HumanoidRootPart and update it live with the slider.
+if genv.RYU_HUB_HOP_RADIUS_PREVIEW then
+	pcall(function() genv.RYU_HUB_HOP_RADIUS_PREVIEW:Destroy() end)
+end
+local hopRadiusAdornment = Instance.new("SphereHandleAdornment")
+hopRadiusAdornment.Name = "RYUHubNearbyPlayerRadiusPreview"
+hopRadiusAdornment.Color3 = C.accent
+hopRadiusAdornment.Transparency = 0.90
+hopRadiusAdornment.Radius = CONFIG.AUTO_HOP_RADIUS
+hopRadiusAdornment.Shading = Enum.AdornShading.XRay
+hopRadiusAdornment.DoubleSided = true
+hopRadiusAdornment.Visible = true
+hopRadiusAdornment.CFrame = CFrame.new()
+hopRadiusAdornment.Parent = workspace
+genv.RYU_HUB_HOP_RADIUS_PREVIEW = hopRadiusAdornment
+
+local function updateHopRadiusPreview()
+	if not hopRadiusAdornment.Parent then return end
+	hopRadiusAdornment.Radius = CONFIG.AUTO_HOP_RADIUS
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	hopRadiusAdornment.Adornee = root
+end
+
+player.CharacterAdded:Connect(function(char)
+	task.spawn(function()
+		local root = char:WaitForChild("HumanoidRootPart", 10)
+		if root and hopRadiusAdornment.Parent then
+			hopRadiusAdornment.Adornee = root
+			hopRadiusAdornment.Radius = CONFIG.AUTO_HOP_RADIUS
+		end
+	end)
+end)
+player.CharacterRemoving:Connect(function(char)
+	local adornee = hopRadiusAdornment.Adornee
+	if adornee and adornee:IsDescendantOf(char) then
+		hopRadiusAdornment.Adornee = nil
+	end
+end)
+updateHopRadiusPreview()
 
 local hopTrack = makeInstance("Frame", {
 	Position = UDim2.fromOffset(14, 53),
@@ -8963,7 +9018,8 @@ local function setHopRadiusFromX(x)
 	alpha = (snapped - HOP_MIN) / HOP_SPAN
 	hopFill.Size = UDim2.new(alpha, 0, 1, 0)
 	hopKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
-	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs"
+	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | Live 3D preview"
+	updateHopRadiusPreview()
 end
 hopTrack.InputBegan:Connect(function(input)
 	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -9285,8 +9341,12 @@ do
 	-- Auto Hide Aura / Auto Invisible / Limitless Teleport (use the game's own remote)
 	do
 		local function fire(args)
-			local remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
-			if remote and remote:IsA("RemoteEvent") then remote:FireServer(args) end
+			local remote = ReplicatedStorage:FindFirstChild("RemoteEvent") or ReplicatedStorage:WaitForChild("RemoteEvent", 3)
+			if remote and remote:IsA("RemoteEvent") then
+				remote:FireServer(args)
+				return true
+			end
+			return false
 		end
 
 		local function auraShowing()
@@ -9298,63 +9358,95 @@ do
 			return false
 		end
 
-		local auraOn, auraRun = false, 0
+		-- Start ON and keep checking. The row is also shown ON when the hub opens.
+		local auraOn, auraRun = true, 0
+		local function setAuraEnabled(value, logChange)
+			auraOn = value == true
+			auraRun += 1
+			if logChange then pushLog("Auto Hide Aura: " .. (auraOn and "ON" or "OFF")) end
+			if not auraOn then return end
+			local mine = auraRun
+			task.spawn(function()
+				while auraOn and mine == auraRun and gui.Parent and isCurrent() do
+					if auraShowing() then
+						pcall(fire, { "ConcealRevealAura" })
+						task.wait(3) -- allow the server time to conceal the aura
+					end
+					task.wait(2)
+				end
+			end)
+		end
 		makeToggleRow(settingsPage, 24, "🌫", "Auto Hide Aura",
-			"Hides your aura whenever it shows (checked every 2 seconds).",
-			false,
-			function(val)
-				auraOn = val
-				auraRun += 1
-				pushLog("Auto Hide Aura: " .. (val and "ON" or "OFF"))
-				if not val then return end
-				local mine = auraRun
-				task.spawn(function()
-					while auraOn and mine == auraRun and gui.Parent and isCurrent() do
-						if auraShowing() then
-							pcall(fire, { "ConcealRevealAura" })
-							task.wait(3) -- give the server time before checking again
-						end
-						task.wait(2)
-					end
-				end)
-			end
+			"Starts ON. Re-checks every 2 seconds and conceals your aura when it appears.",
+			true,
+			function(val) setAuraEnabled(val, true) end
 		)
+		setAuraEnabled(true, false)
 
-		local invisState = { invisible = false, watch = false, on = false, run = 0 }
-		local function watchInvisible()
-			if invisState.watch then return end
+		local invisState = { invisible = false, watch = false, remoteWait = false, characterWatch = false, on = true, run = 0 }
+		local function connectInvisibleRemote(remote)
+			if invisState.watch or not (remote and remote:IsA("RemoteEvent")) then return end
 			invisState.watch = true
-			local remote = ReplicatedStorage:FindFirstChild("RemoteEvent") or ReplicatedStorage:WaitForChild("RemoteEvent", 5)
-			if remote then
-				remote.OnClientEvent:Connect(function(data)
-					if type(data) == "table" and data[1] == "Invisible" and data[3] == player then
-						invisState.invisible = data[2] == true
+			remote.OnClientEvent:Connect(function(data)
+				if type(data) == "table" and data[1] == "Invisible" and data[3] == player then
+					invisState.invisible = data[2] == true
+				end
+			end)
+		end
+		local function watchInvisible()
+			if not invisState.watch then
+				local remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
+				if remote then
+					connectInvisibleRemote(remote)
+				elseif not invisState.remoteWait then
+					invisState.remoteWait = true
+					local waitConn
+					waitConn = ReplicatedStorage.ChildAdded:Connect(function(child)
+						if child.Name == "RemoteEvent" and child:IsA("RemoteEvent") then
+							connectInvisibleRemote(child)
+							if waitConn then waitConn:Disconnect() end
+							invisState.remoteWait = false
+						end
+					end)
+					-- Close the tiny race where the RemoteEvent appears as the listener is attached.
+					local appeared = ReplicatedStorage:FindFirstChild("RemoteEvent")
+					if appeared then
+						connectInvisibleRemote(appeared)
+						if waitConn then waitConn:Disconnect() end
+						invisState.remoteWait = false
 					end
+				end
+			end
+			if not invisState.characterWatch then
+				invisState.characterWatch = true
+				player.CharacterAdded:Connect(function()
+					invisState.invisible = false
 				end)
 			end
-			player.CharacterAdded:Connect(function() invisState.invisible = false end)
+		end
+		local function setInvisibleEnabled(value, logChange)
+			invisState.on = value == true
+			invisState.run += 1
+			if logChange then pushLog("Auto Invisible: " .. (invisState.on and "ON" or "OFF")) end
+			if not invisState.on then return end
+			watchInvisible()
+			local mine = invisState.run
+			task.spawn(function()
+				while invisState.on and mine == invisState.run and gui.Parent and isCurrent() do
+					if not invisState.invisible and player.Character then
+						pcall(fire, { "Skill_Invisible" })
+						task.wait(5) -- wait for the server state update / skill cooldown
+					end
+					task.wait(2)
+				end
+			end)
 		end
 		makeToggleRow(settingsPage, 25, "👻", "Auto Invisible",
-			"Keeps you invisible: uses the Invisible skill whenever you are visible (checked every 2 seconds).",
-			false,
-			function(val)
-				invisState.on = val
-				invisState.run += 1
-				pushLog("Auto Invisible: " .. (val and "ON" or "OFF"))
-				if not val then return end
-				watchInvisible()
-				local mine = invisState.run
-				task.spawn(function()
-					while invisState.on and mine == invisState.run and gui.Parent and isCurrent() do
-						if not invisState.invisible and player.Character then
-							pcall(fire, { "Skill_Invisible" })
-							task.wait(5) -- wait for the server answer / skill cooldown
-						end
-						task.wait(2)
-					end
-				end)
-			end
+			"Starts ON. Reapplies the Invisible skill whenever the server reports you are visible.",
+			true,
+			function(val) setInvisibleEnabled(val, true) end
 		)
+		setInvisibleEnabled(true, false)
 
 		local tpConn
 		makeToggleRow(settingsPage, 26, "⚡", "Limitless Teleport",
