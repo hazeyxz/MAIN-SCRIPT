@@ -2389,13 +2389,26 @@ genv.RYU_HUB_TRACK_CONNECTION(player.Idled:Connect(function()
 end))
 
 --// Save / Load Config (JSON file in the executor workspace, one per account)
-local CAN_FILE = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
+-- File persistence only requires readfile + writefile. isfile is optional because
+-- several executors provide file IO without exposing an isfile helper.
+local CAN_FILE = type(writefile) == "function" and type(readfile) == "function"
 local lastSavedJson = nil
 local lastSavedPosVec = nil
 local pendingResume = nil
+local CONFIG_LOAD_DIAGNOSTIC = "not checked"
 
 local function getConfigFileName()
 	return string.format("%s_%d.json", CONFIG.CONFIG_FILE_BASE, player.UserId)
+end
+
+local function configFileExists(fileName)
+	if type(isfile) == "function" then
+		local ok, exists = pcall(isfile, fileName)
+		if ok and exists == true then return true end
+	end
+	-- Fallback for executors without isfile (or with an unreliable isfile).
+	local ok, contents = pcall(readfile, fileName)
+	return ok and type(contents) == "string" and contents ~= ""
 end
 
 local function findIndexByName(list, value)
@@ -2439,7 +2452,7 @@ local function collectConfig()
 		pos = lastSavedPosVec -- avoid rewriting the file for tiny movements
 	end
 	return {
-		Version = 5,
+		Version = 6,
 		ConfigScalars = collectConfigScalars(),
 		AUTO_RESPAWN = CONFIG.AUTO_RESPAWN,
 		RETURN_ON_RESPAWN = CONFIG.RETURN_ON_RESPAWN,
@@ -2486,6 +2499,13 @@ local function collectConfig()
 		DtEnd = DT.endName,
 		NpcFarm = npcFarmEnabled,
 		StatFarm = statFarmEnabled,
+		StatFarmEnabled = statFarmEnabled,
+		StatOption = getSelectedStatOption().Name,
+		StatSelectedOption = getSelectedStatOption().Name,
+		StatOptionIndex = selectedStatIndex,
+		StatCategory = getSelectedStatOption().Category,
+		StatSpotName = getSelectedStatOption().SpotName,
+		StatResumeEnabled = CONFIG.AUTO_RESUME_ENABLED,
 		NpcSpot = getSelectedNpcSpot().Name,
 		MultiNpcEnabled = multiNpcState.enabled,
 		MultiNpcStop2 = npcSpotNameAt(2) or "",
@@ -2493,7 +2513,6 @@ local function collectConfig()
 		MultiNpcSlot = multiNpcState.slot,
 		NPC_INSTANT_TP = false,
 		NPC_TWEEN_SPEED = CONFIG.NPC_TWEEN_SPEED,
-		StatOption = getSelectedStatOption().Name,
 		StatGoalMode = statGoalMode,
 		StatGoalTarget = statGoalTargetText,
 		StatManualGain = statManualGainText,
@@ -2519,12 +2538,21 @@ saveConfig = function(force)
 	if not okEnc then
 		return false, "could not encode config: " .. tostring(json)
 	end
+	local fileName = getConfigFileName()
 	if not force and json == lastSavedJson then
-		return true
+		local okRead, existing = pcall(readfile, fileName)
+		if okRead and type(existing) == "string" and existing == json then
+			return true
+		end
 	end
-	local okWrite, err = pcall(writefile, getConfigFileName(), json)
+	local okWrite, err = pcall(writefile, fileName, json)
 	if not okWrite then
 		return false, tostring(err)
+	end
+	-- Read-after-write verification prevents silently caching a failed/partial save.
+	local okVerify, verify = pcall(readfile, fileName)
+	if not okVerify or type(verify) ~= "string" or verify ~= json then
+		return false, "config write could not be verified; check executor file permissions"
 	end
 	lastSavedJson = json
 	if data.LastPos then
@@ -2537,22 +2565,33 @@ local function deleteConfig()
 	if not CAN_FILE or type(delfile) ~= "function" then
 		return false
 	end
-	local okExists, exists = pcall(isfile, getConfigFileName())
-	if okExists and exists then
-		return pcall(delfile, getConfigFileName())
+	local fileName = getConfigFileName()
+	if configFileExists(fileName) then
+		return pcall(delfile, fileName)
 	end
 	return true
 end
 
 local function loadConfig()
-	if not CAN_FILE then return false end
+	if not CAN_FILE then
+		CONFIG_LOAD_DIAGNOSTIC = "executor needs readfile + writefile"
+		return false
+	end
 	local fname = getConfigFileName()
-	local okExists, exists = pcall(isfile, fname)
-	if not (okExists and exists) then return false end
+	if not configFileExists(fname) then
+		CONFIG_LOAD_DIAGNOSTIC = "no saved config found at " .. fname
+		return false
+	end
 	local okRead, raw = pcall(readfile, fname)
-	if not okRead or type(raw) ~= "string" or raw == "" then return false end
+	if not okRead or type(raw) ~= "string" or raw == "" then
+		CONFIG_LOAD_DIAGNOSTIC = "saved config exists but could not be read"
+		return false
+	end
 	local okDec, data = pcall(function() return HttpService:JSONDecode(raw) end)
-	if not okDec or type(data) ~= "table" then return false end
+	if not okDec or type(data) ~= "table" then
+		CONFIG_LOAD_DIAGNOSTIC = "saved config is not valid JSON"
+		return false
+	end
 
 	local function bool(key, current)
 		if type(data[key]) == "boolean" then return data[key] end
@@ -2675,7 +2714,21 @@ local function loadConfig()
 	else
 		multiNpcState.slot = 1
 	end
-	local si = findIndexByName(CONFIG.STAT_OPTIONS, data.StatOption)
+	local savedStatOption = data.StatOption
+	if type(savedStatOption) ~= "string" or savedStatOption == "" then
+		savedStatOption = data.StatSelectedOption
+	end
+	local si = findIndexByName(CONFIG.STAT_OPTIONS, savedStatOption)
+	if not si then
+		local savedIndex = tonumber(data.StatOptionIndex)
+		if savedIndex then
+			savedIndex = math.clamp(math.floor(savedIndex + 0.5), 1, #CONFIG.STAT_OPTIONS)
+			local indexedOption = CONFIG.STAT_OPTIONS[savedIndex]
+			if indexedOption and (type(data.StatCategory) ~= "string" or indexedOption.Category == data.StatCategory) then
+				si = savedIndex
+			end
+		end
+	end
 	if si then selectedStatIndex = si end
 
 	statGoalMode = str("StatGoalMode", statGoalMode)
@@ -2704,9 +2757,11 @@ local function loadConfig()
 	end
 
 	-- Decide what to resume after the character loads
+	local savedStatOn = data.StatFarm
+	if type(savedStatOn) ~= "boolean" then savedStatOn = data.StatFarmEnabled end
 	if CONFIG.AUTO_RESUME_ENABLED then
 		local npcOn = data.NpcFarm == true and not DT.enabled
-		local statOn = data.StatFarm == true and not DT.enabled
+		local statOn = savedStatOn == true and not DT.enabled
 		if npcOn or statOn then
 			npcFarmEnabled = npcOn
 			statFarmEnabled = statOn
@@ -2730,13 +2785,27 @@ local function loadConfig()
 		elseif savedPos and CONFIG.RETURN_ON_RESPAWN and not DT.enabled then
 			pendingResume = { Position = savedPos, ToolName = lastGrindToolName, Label = lastGrindLabel or "last spot", Long = true }
 		end
+	elseif savedStatOn == true then
+		CONFIG_LOAD_DIAGNOSTIC = "loaded selected Stat area; Stat Farm was saved ON but Resume on Rejoin is OFF"
 	end
+	CONFIG_LOAD_DIAGNOSTIC = CONFIG_LOAD_DIAGNOSTIC == "loaded selected Stat area; Stat Farm was saved ON but Resume on Rejoin is OFF" and CONFIG_LOAD_DIAGNOSTIC or ("loaded " .. fname)
 	return true
 end
 
-if loadConfig() then
+local configLoaded = loadConfig()
+if configLoaded then
 	pushLog("Config loaded: " .. getConfigFileName())
+else
+	pushLog("Config not loaded: " .. tostring(CONFIG_LOAD_DIAGNOSTIC))
 end
+
+-- Save before manual resets / character replacement (Humanoid.Died is not guaranteed first).
+genv.RYU_HUB_TRACK_CONNECTION(player.CharacterRemoving:Connect(function()
+	if isCurrent() and saveConfig then
+		local ok, why = saveConfig(true)
+		if not ok then warn("[RYU HUB] CharacterRemoving config save failed: " .. tostring(why)) end
+	end
+end))
 
 -- Lock all legacy flight / instant character TP switches OFF even when loading an older config.
 CONFIG.FLY_TO_STAT = false
@@ -4313,9 +4382,9 @@ end
 --// 4. AUTO FARM NPC PAGE
 local farmPage = pages["NPC Farming"]
 
-saveConfigIfAuto = function()
-	if CONFIG.AUTO_SAVE_ENABLED then
-		local ok, why = saveConfig(false)
+saveConfigIfAuto = function(force)
+	if force == true or CONFIG.AUTO_SAVE_ENABLED then
+		local ok, why = saveConfig(force == true)
 		if not ok then pushLog("Config auto-save failed: " .. tostring(why)) end
 	end
 end
@@ -4774,7 +4843,7 @@ QUEST_API.statDropdownRow, QUEST_API.setStatDropdown = makeSearchDropdownRow(
 		statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
 		applySelectedStat(statFarmEnabled)
 		pushLog("Stat Target -> " .. opt.Name)
-		saveConfigIfAuto()
+		saveConfigIfAuto(true)
 	end
 )
 
@@ -4878,7 +4947,7 @@ do
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
 			if dragging then
 				pushLog("Tween speed: " .. CONFIG.NPC_TWEEN_SPEED .. " studs/sec")
-				if CONFIG.AUTO_SAVE_ENABLED then saveConfig(false) end
+				if CONFIG.AUTO_SAVE_ENABLED then saveConfig(true) end
 			end
 			dragging = false
 		end
@@ -5378,7 +5447,7 @@ QUEST_API.setStatFarm = function(on)
 	elseif not npcFarmEnabled then
 		TRAVEL.cancel()
 	end
-	saveConfigIfAuto()
+	saveConfigIfAuto(true)
 end
 
 -- used by Auto Sath Quest: select a stat spot by index (and tween/equip if farming)
@@ -5390,7 +5459,7 @@ QUEST_API.selectStat = function(idx)
 	statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
 	applySelectedStat(statFarmEnabled)
 	pushLog("Stat Target -> " .. opt.Name)
-	saveConfigIfAuto()
+	saveConfigIfAuto(true)
 end
 
 local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area [RISKY]",
@@ -9812,7 +9881,7 @@ makeActionRow(
 	-5,
 	"💾",
 	"Save Config",
-	"Saves all toggles + what you are grinding. On rejoin it re-enables them and tweens you back.",
+	"Saves selected Stat area, farm ON/OFF, speed, and feature settings. Resume on Rejoin controls restarting farms.",
 	"Save",
 	function()
 		CONFIG.AUTO_SAVE_ENABLED = true
