@@ -1,5 +1,10 @@
 --// =====================================================================
 --// RYU Hub - Auto Training / Quest Recovery / Stat & Token Estimators
+--// [RISKY] marks modules that automate gameplay, fire game remotes, manipulate NPCs,
+--// synthesize input, use executor APIs, or switch servers. This is a caution label,
+--// not a guarantee about anti-cheat detection.
+--// All in-world character travel uses the shared TweenService helper only. No character
+--// PivotTo, direct CFrame placement, instant-TP fallback, flight controller, or noclip.
 --// =====================================================================
 
 local Players = game:GetService("Players")
@@ -36,32 +41,32 @@ local CONFIG = {
 	MAIN_TRAIN            = "FS",  -- FS, BT, PSY, MS or JF
 	AUTO_TRAIN            = false,
 	STEADY_CAMERA         = true,
-	-- Auto Farm Stats travel: fly directly to the area instead of teleporting.
-	-- Needs flight unlocked in game (double jump). Works with keyboard or touch controls.
-	FLY_TO_STAT           = true,
-	FLY_LOCK_CAMERA       = false,          -- false: camera stays free, only the character is moved along the route
-	FLY_SPEED_PERCENT     = 1.5,            -- fly at this fraction of the player's own flying speed (1.0 = 100%, 1.5 = 150%)
-	FLY_SPEED             = 250,            -- fallback studs/second if the player's flying speed could not be measured
-	FLY_TOGGLE_KEY        = Enum.KeyCode.Space, -- double-tapped to start / stop flying
-	FLY_SPAWN_WAIT        = { 1.5, 3.5 },   -- random pause (seconds) before taking off
-	FLY_CRUISE_HEIGHT     = { 60, 220 },    -- random studs above the higher of start / destination
-	FLY_WAYPOINTS         = { 1, 2 },       -- random number of bends in the route (long flat trips only)
-	FLY_SIDE_SPREAD       = 0.12,           -- how far a bend may swing sideways (fraction of the distance)
-	FLY_MAX_SIDE          = 150,            -- ...but never more than this many studs
-	FLY_AVOID_RADIUS      = 5,              -- clearance kept from walls / rocks (studs)
-	FLY_LOOK_AHEAD        = { 35, 260 },    -- obstacle scan distance (grows with flight speed)
-	FLY_CAM_TURN          = 160,            -- fastest the camera may turn sideways (degrees per second)
-	FLY_CAM_TILT          = 110,             -- fastest the camera may tilt up / down (degrees per second)
-	FLY_WALK_SPEED        = 32,             -- walking speed while recording / following a door path
-	FLY_DOOR_JUMP         = 25,             -- a gap this big between path points means the door teleported you
-	FLY_DOOR_SPOTS        = { ["1B BT"] = true, ["100B BT"] = true, ["10T BT"] = true }, -- walk in through the BT entrance
-	FLY_LOCK_AT           = 0.8,            -- once this fraction of the trip is flown the camera locks onto the area
-	FLY_TWEEN_RANGE       = { 15, 30 },     -- studs from the area where the flight stops and a smooth tween takes over
-	FLY_TO_NPC            = true,           -- Auto Farm NPC flies to the spot instead of teleporting
+	-- All in-world Auto Farm Stats travel uses TweenService; legacy flight options below stay locked OFF.
+	-- No flight, noclip, or instant character teleport is used for area travel.
+	FLY_TO_STAT           = false,
+	FLY_LOCK_CAMERA       = false,          -- legacy option; flight controller is removed
+	FLY_SPEED_PERCENT     = 1.5,            -- legacy setting retained for config compatibility; unused
+	FLY_SPEED             = 250,            -- legacy flight setting; unused in TweenService-only mode
+	FLY_TOGGLE_KEY        = Enum.KeyCode.Space, -- legacy flight setting; unused in TweenService-only mode
+	FLY_SPAWN_WAIT        = { 1.5, 3.5 },   -- legacy flight setting; unused
+	FLY_CRUISE_HEIGHT     = { 60, 220 },    -- legacy flight setting; unused
+	FLY_WAYPOINTS         = { 1, 2 },       -- legacy flight setting; unused
+	FLY_SIDE_SPREAD       = 0.12,           -- legacy flight setting; unused
+	FLY_MAX_SIDE          = 150,            -- legacy flight setting; unused
+	FLY_AVOID_RADIUS      = 5,              -- legacy flight setting; unused
+	FLY_LOOK_AHEAD        = { 35, 260 },    -- legacy flight setting; unused
+	FLY_CAM_TURN          = 160,            -- legacy flight setting; unused
+	FLY_CAM_TILT          = 110,            -- legacy flight setting; unused
+	FLY_WALK_SPEED        = 32,             -- legacy path-recording setting; unused
+	FLY_DOOR_JUMP         = 25,             -- legacy BT path metadata; no automatic door teleport is used
+	FLY_DOOR_SPOTS        = { ["1B BT"] = true, ["100B BT"] = true, ["10T BT"] = true }, -- legacy door-path metadata
+	FLY_LOCK_AT           = 0.8,            -- legacy flight setting; unused
+	FLY_TWEEN_RANGE       = { 15, 30 },     -- legacy flight setting; all travel is tweened from the start
+	FLY_TO_NPC            = false,          -- legacy compatibility flag; travel is TweenService-only
 	INVISIBILITY          = true,           -- after respawning, fire the Invisibility skill when heading back to the spot
-	NPC_DEATH_WAIT        = { 5, 15 },      -- random seconds to wait after dying before flying back to the NPC spot
-	BT_ENTRANCE           = Vector3.new(-247, 291, 940), -- BT areas behind the door: land here, then walk in
-	-- 1B / 100B / 10T BT: fly to BT_FLY_POINT, land, then walk the steps in order up to the selected area
+	NPC_DEATH_WAIT        = { 5, 15 },      -- random seconds to wait after dying before tweening back to the NPC spot
+	BT_ENTRANCE           = Vector3.new(-247, 291, 940), -- legacy BT entrance reference; not used for flight or instant travel
+	-- 1B / 100B / 10T BT: follow these configured waypoints using TweenService only
 	BT_FLY_POINT          = Vector3.new(-166, 291, 920),
 	BT_WALK_ROUTE         = {
 		["1B BT"]   = { Vector3.new(-243, 291, 939), Vector3.new(-246, 290, 965), Vector3.new(-244, 287, 981) },
@@ -73,7 +78,7 @@ local CONFIG = {
 	AUTO_BEST_AREA        = false, -- Auto Farm Stats moves up to better areas as your stat grows
 	-- Auto Sath Quest picks the best stat spot you qualify for. Spots whose name has no number need a value here:
 	QUEST_SPOT_TIERS      = { Stone = 100, Crystal = 100e3 },
-	-- Where Movement Speed / Jump Force are trained (Auto Train teleports here once)
+	-- Where Movement Speed / Jump Force are trained (Auto Train tweens here once)
 	MSJF_SPOTS            = {
 		MS = Vector3.new(-446, 266, 1452),
 		JF = Vector3.new(-460, 262, 1484),
@@ -88,13 +93,13 @@ local CONFIG = {
 	AUTO_REJOIN           = false,  -- rejoin by itself when kicked / disconnected
 	SATH_QUEST_INTERVAL   = 3, -- seconds between each Sath quest claim
 	AUTO_EXECUTE_ENABLED  = false,
-	-- Auto Execute reloads this same keyless source from GitHub after server teleports.
+	-- Auto Execute reloads this same keyless source from GitHub after server changes (not in-world movement).
 	AUTO_EXECUTE_URL      = "https://raw.githubusercontent.com/hazeyxz/MAIN-SCRIPT/refs/heads/main/SPTS",
 
 	-- Save Config
 	CONFIG_FILE_BASE      = "RYU_Hub_Config", -- file becomes RYU_Hub_Config_<UserId>.json
 	AUTO_SAVE_ENABLED     = false,            -- turned on automatically by the Save Config button
-	AUTO_RESUME_ENABLED   = true,             -- on rejoin: re-enable farms + teleport back
+	AUTO_RESUME_ENABLED   = true,             -- on rejoin: re-enable farms + tween back
 
 	-- Decal ID: 12657083040
 	BACKGROUND_IMAGE      = "rbxthumb://type=Asset&id=140365223312854&w=420&h=420",
@@ -110,12 +115,11 @@ local CONFIG = {
 	-- in this hotbar slot (1-9). The tool that really ends up in hand is checked against PSY_TOOL_NAME.
 	PSY_HOTBAR_SLOT       = 3,
 	-- Where to grind Psychic BEFORE the 1M area unlocks. This location is not known to the hub and is NOT guessed.
-	-- Fill it in as Vector3.new(x, y, z) and Auto Sath Quest flies there with the Auto Farm Stats flight.
+	-- Fill it in as Vector3.new(x, y, z) and Auto Sath Quest tweens there with the shared travel helper.
 	-- Left as nil: it trains where you stand and never enters the 1M area early.
 	PSY_TRAIN_SPOT        = nil,
-	-- Psychic training below the 1M area: when standing on the ground and the Fly skill is unlocked, take off with the
-	-- same flight as Auto Farm Stats and train while flying. Set false to always train on the ground.
-	PSY_FLY_TRAIN         = true,
+	-- Legacy psychic flight option. It is locked OFF; travel to any configured Psychic spot uses TweenService.
+	PSY_FLY_TRAIN         = false,
 
 	-- Stat estimator defaults (FS, BT, PSY, MS, JF, or AUTO)
 	STAT_GOAL_MODE        = "AUTO", -- "AUTO", "FS", "BT", "PSY", "MS", "JF"
@@ -199,7 +203,7 @@ local CONFIG = {
 	NPC_SCAN_INTERVAL     = 0.35,
 	NPC_CACHE_REFRESH     = 1.75,
 	NPC_TWEEN_SPEED       = 65, -- studs per second; adjustable in NPC Farming
-	NPC_INSTANT_TP        = false, -- direct NPC travel; does not affect stat travel
+	NPC_INSTANT_TP        = false, -- locked OFF: all in-world movement uses TweenService
 
 	-- Bring NPC settings
 	BRING_NPC_ENABLED     = false,
@@ -915,7 +919,7 @@ local function makeToggleRow(parent, order, symbol, titleText, descText, initial
 		Size = UDim2.new(1, -118, 0, 18),
 		BackgroundTransparency = 1,
 		Text = titleText,
-		TextColor3 = C.text,
+		TextColor3 = (string.find(titleText, "[RISKY]", 1, true) and Color3.fromRGB(255, 92, 92)) or C.text,
 		TextSize = 13,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -992,7 +996,7 @@ local function makeActionRow(parent, order, symbol, titleText, descText, btnLabe
 		Size = UDim2.new(1, -142, 0, 18),
 		BackgroundTransparency = 1,
 		Text = titleText,
-		TextColor3 = C.text,
+		TextColor3 = (string.find(titleText, "[RISKY]", 1, true) and Color3.fromRGB(255, 92, 92)) or C.text,
 		TextSize = 13,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -1059,7 +1063,7 @@ local function makeSearchDropdownRow(parent, order, symbol, titleText, descText,
 		Size = UDim2.new(1, -214, 0, 18),
 		BackgroundTransparency = 1,
 		Text = titleText,
-		TextColor3 = C.text,
+		TextColor3 = (string.find(titleText, "[RISKY]", 1, true) and Color3.fromRGB(255, 92, 92)) or C.text,
 		TextSize = 13,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -1564,41 +1568,103 @@ local function getSelectedStatOption()
 	return CONFIG.STAT_OPTIONS[selectedStatIndex] or CONFIG.STAT_OPTIONS[1]
 end
 
-local function teleportOnceToPosition(pos, instant)
-	local char = player.Character
-	local hrp = char and char:FindFirstChild("HumanoidRootPart")
-	if not (char and hrp and pos) then return end
-	if instant then
-		if char.Parent then char:PivotTo(CFrame.new(pos) * hrp.CFrame.Rotation) end
-		lastGrindPosition = pos
-		return
+--// [RISKY] Shared TweenService-only character movement. The helper has no instant-movement argument.
+--// This is smoother than instant placement, but TweenService movement can still be detected.
+local activeCharacterTravel = nil
+local characterTravelSerial = 0
+
+local function cancelCharacterTravel()
+	characterTravelSerial += 1
+	local active = activeCharacterTravel
+	activeCharacterTravel = nil
+	if active and active.Tween and not active.Done then
+		pcall(function() active.Tween:Cancel() end)
 	end
-	local dist = (hrp.Position - pos).Magnitude
-	if dist > 8 then
-		-- noclip only while moving, then restore collisions
-		local was = {}
-		for _, p in ipairs(char:GetDescendants()) do
-			if p:IsA("BasePart") and p.CanCollide then was[#was + 1] = p end
-		end
-		local conn = RunService.Stepped:Connect(function()
-			for _, p in ipairs(was) do p.CanCollide = false end
-		end)
-		local goal = CFrame.new(pos) * hrp.CFrame.Rotation
-		-- Smooth, visibly continuous travel at a steady pace; duration scales with distance.
-		local speed = math.clamp(tonumber(CONFIG.NPC_TWEEN_SPEED) or 65, 20, 1500)
-		local info = TweenInfo.new(math.max(0.35, dist / speed), Enum.EasingStyle.Linear)
-		local tw = TweenService:Create(hrp, info, { CFrame = goal })
-		tw:Play()
-		pcall(function() tw.Completed:Wait() end)
-		conn:Disconnect()
-		for _, p in ipairs(was) do p.CanCollide = true end
-		hrp.AssemblyLinearVelocity = Vector3.zero
-	end
-	if char.Parent then char:PivotTo(CFrame.new(pos)) end
-	lastGrindPosition = pos
 end
 
--- Invisibility: RemoteEvent:FireServer({ "Skill_Invisible" })
+local function resolveTweenWaypoints(destination)
+	-- Preserve the configured BT doorway route, but tween each point without noclip.
+	for _, route in pairs(CONFIG.BT_WALK_ROUTE or {}) do
+		local last = route[#route]
+		if last and (last - destination).Magnitude <= 6 then
+			return route
+		end
+	end
+	return { destination }
+end
+
+local function tweenCharacterToPosition(pos)
+	if typeof(pos) ~= "Vector3" then return false end
+	local char = player.Character
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	local hrp = char and char:FindFirstChild("HumanoidRootPart")
+	if not (char and hum and hum.Health > 0 and hrp and hrp.Parent) then return false end
+
+	local active = activeCharacterTravel
+	if active and active.Root == hrp and (active.Target - pos).Magnitude <= 1 then
+		while not active.Done and activeCharacterTravel == active and isCurrent() do
+			task.wait(0.05)
+		end
+		return active.Success == true
+	end
+
+	cancelCharacterTravel()
+	characterTravelSerial += 1
+	local mine = characterTravelSerial
+	active = {
+		Serial = mine,
+		Root = hrp,
+		Target = pos,
+		Tween = nil,
+		Done = false,
+		Success = false,
+	}
+	activeCharacterTravel = active
+
+	local ok, err = pcall(function()
+		local speed = math.clamp(tonumber(CONFIG.NPC_TWEEN_SPEED) or 65, 20, 120)
+		local waypoints = resolveTweenWaypoints(pos)
+		for _, waypoint in ipairs(waypoints) do
+			if mine ~= characterTravelSerial or player.Character ~= char or not hrp.Parent or hum.Health <= 0 then
+				error("travel cancelled or character changed")
+			end
+			local distance = (hrp.Position - waypoint).Magnitude
+			if distance > 1.5 then
+				local goal = CFrame.new(waypoint) * hrp.CFrame.Rotation
+				local duration = math.max(0.2, distance / speed)
+				local moveTween = TweenService:Create(
+					hrp,
+					TweenInfo.new(duration, Enum.EasingStyle.Linear, Enum.EasingDirection.Out),
+					{ CFrame = goal }
+				)
+				active.Tween = moveTween
+				moveTween:Play()
+				local playbackState = moveTween.Completed:Wait()
+				if mine ~= characterTravelSerial or playbackState ~= Enum.PlaybackState.Completed then
+					error("movement tween did not complete")
+				end
+			end
+		end
+	end)
+
+	if activeCharacterTravel == active then
+		active.Done = true
+		active.Success = ok and player.Character == char and hrp.Parent ~= nil
+		active.Tween = nil
+	end
+	if not ok then
+		pushLog("Tween travel stopped: " .. tostring(err))
+		return false
+	end
+	if active.Success then
+		lastGrindPosition = pos
+		return true
+	end
+	return false
+end
+
+
+-- [RISKY] Invisibility: RemoteEvent:FireServer({ "Skill_Invisible" })
 local function fireInvisibility()
 	if not CONFIG.INVISIBILITY then return end
 	local remote = ReplicatedStorage:FindFirstChild("RemoteEvent") or ReplicatedStorage:WaitForChild("RemoteEvent", 3)
@@ -1608,7 +1674,7 @@ local function fireInvisibility()
 				"Skill_Invisible",
 			},
 		}
-		pcall(function() remote:FireServer(table.unpack(args)) end)
+		pcall(function() remote:FireServer(table.unpack(args)) end) -- [RISKY] game invisibility skill remote
 		pushLog("Invisibility fired")
 	end
 end
@@ -1631,1030 +1697,85 @@ local function equipTrainingToolForCategory(category)
 	end
 end
 
---// Fly to a stat area with the game's own flight controls (direct route + temporary noclip)
+--// Tween-only travel API (keeps the existing farm / quest call signatures intact).
+--// Flight controls, noclip, direct CFrame writes and instant-TP fallbacks are removed.
 do
-	local serial = 0
-	local activeChar, activeTarget, activeAlive = nil, nil, nil -- trip in progress
-	local held = {}
-	local rng = Random.new()
-
-	local function sendKey(key, down)
-		local ok = pcall(function()
-			game:GetService("VirtualInputManager"):SendKeyEvent(down, key, false, game)
-		end)
-		if not ok then
-			local fn = down and keypress or keyrelease
-			if type(fn) == "function" then
-				local code = (key == Enum.KeyCode.Space) and 0x20 or string.byte(key.Name)
-				pcall(fn, code)
-			end
+	local function setTravelStatus(target, message)
+		if target and target.Kind == "npc" and QUEST_API.setNpcStatusText then
+			QUEST_API.setNpcStatusText("Target: " .. tostring(target.Name) .. " (" .. message .. ")")
+		elseif target and target.Kind == "stat" and DT.statLbl then
+			DT.statLbl.Text = tostring(target.Name) .. "  •  " .. message
 		end
 	end
-
-	local function setKey(key, down)
-		down = down == true
-		if (held[key] == true) == down then return end
-		held[key] = down or nil
-		sendKey(key, down)
-	end
-
-	-- Touch input (VirtualInputManager). state: 0 = press, 1 = drag, 2 = lift
-	local function sendTouch(state, x, y)
-		return pcall(function()
-			game:GetService("VirtualInputManager"):SendTouchEvent(7, state, x, y)
-		end)
-	end
-
-	local function findTouchControl(...)
-		local pg = player:FindFirstChildOfClass("PlayerGui")
-		local gui = pg and pg:FindFirstChild("TouchGui")
-		if not gui or not gui.Enabled then return nil end
-		for _, name in ipairs({ ... }) do
-			local obj = gui:FindFirstChild(name, true)
-			if obj and obj.Visible then return obj, gui end
-		end
-		return nil
-	end
-
-	local function screenPoint(obj, gui, fx, fy)
-		local p = obj.AbsolutePosition + Vector2.new(obj.AbsoluteSize.X * fx, obj.AbsoluteSize.Y * fy)
-		if not gui.IgnoreGuiInset then
-			p += game:GetService("GuiService"):GetGuiInset()
-		end
-		return p
-	end
-
-	-- Different executors support different ways of "double jumping", so each is tried until one works
-	local JUMP_METHODS = {
-		touch = function()
-			local btn, gui = findTouchControl("JumpButton")
-			if not btn then return false end
-			local p = screenPoint(btn, gui, 0.5, 0.5)
-			if not sendTouch(0, p.X, p.Y) then return false end
-			task.wait(0.06)
-			sendTouch(2, p.X, p.Y)
-			return true
-		end,
-		key = function()
-			sendKey(CONFIG.FLY_TOGGLE_KEY, true)
-			task.wait(0.06)
-			sendKey(CONFIG.FLY_TOGGLE_KEY, false)
-			return true
-		end,
-		signal = function()
-			if type(firesignal) ~= "function" then return false end
-			local hum = player.Character and player.Character:FindFirstChildOfClass("Humanoid")
-			if hum then hum.Jump = true end
-			return (pcall(firesignal, UserInputService.JumpRequest))
-		end,
-	}
-	local jumpMethod = nil -- the one that worked last time
-
-	local function jumpOrder()
-		local order = UserInputService.TouchEnabled and { "touch", "key", "signal" } or { "key", "signal", "touch" }
-		if jumpMethod then table.insert(order, 1, jumpMethod) end
-		return order
-	end
-
-	local function doubleJump(name)
-		if not JUMP_METHODS[name]() then return false end
-		task.wait(0.12)
-		return JUMP_METHODS[name]()
-	end
-
-	local function toggleFlight()
-		doubleJump(jumpMethod or jumpOrder()[1])
-	end
-
-	-- ONE jump only (used to drop down out of flight on arrival). Tries the next method only if the
-	-- method could not be sent at all, never sends a second jump.
-	local function singleJump()
-		for _, name in ipairs(jumpOrder()) do
-			if JUMP_METHODS[name]() then return true end
-		end
-		return false
-	end
-
-	-- Forward: W + the same "move forward" the thumbstick sends. If that does not move
-	-- the character, the thumbstick itself is dragged upwards.
-	local forward, useStick, stickPoint = false, false, nil
-	local FORWARD_BIND = "RYUFlyForward"
-
-	local function setStick(on)
-		if on and not stickPoint then
-			local frame, gui = findTouchControl("DynamicThumbstickFrame", "ThumbstickFrame")
-			if not frame then return end
-			local dynamic = frame.Name == "DynamicThumbstickFrame"
-			local p = screenPoint(frame, gui, dynamic and 0.35 or 0.5, dynamic and 0.7 or 0.5)
-			if not sendTouch(0, p.X, p.Y) then return end
-			stickPoint = p - Vector2.new(0, 90)
-			sendTouch(1, p.X, p.Y - 45)
-			sendTouch(1, stickPoint.X, stickPoint.Y)
-		elseif not on and stickPoint then
-			sendTouch(2, stickPoint.X, stickPoint.Y)
-			stickPoint = nil
-		end
-	end
-
-	local function setForward(on)
-		on = on == true
-		setKey(Enum.KeyCode.W, on and UserInputService.KeyboardEnabled)
-		if useStick then setStick(on) end
-		if on == forward then return end
-		forward = on
-		if on then
-			-- runs right after the game's own controls, so it is not overwritten
-			RunService:BindToRenderStep(FORWARD_BIND, Enum.RenderPriority.Input.Value + 1, function()
-				if not useStick then player:Move(Vector3.new(0, 0, -1), true) end
-			end)
-		else
-			RunService:UnbindFromRenderStep(FORWARD_BIND)
-			player:Move(Vector3.zero, true)
-		end
-	end
-
-	local function releaseKeys()
-		setForward(false)
-		setStick(false)
-		for key in pairs(held) do
-			sendKey(key, false)
-		end
-		table.clear(held)
-	end
-
-	-- Airborne without gravity pulling us down = the game's flight is on
-	local function isFlying(hum, hrp)
-		if hum.FloorMaterial ~= Enum.Material.Air then return false end
-		local v1, t1 = hrp.AssemblyLinearVelocity.Y, os.clock()
-		task.wait(0.3)
-		local drop = v1 - hrp.AssemblyLinearVelocity.Y
-		return hum.FloorMaterial == Enum.Material.Air and drop < workspace.Gravity * (os.clock() - t1) * 0.4
-	end
-
-	local function startFlight(hum, hrp, alive)
-		for _, name in ipairs(jumpOrder()) do
-			if not alive() then return false end
-			if isFlying(hum, hrp) then return true end
-			if doubleJump(name) then
-				-- check right away and keep checking, so the route starts the moment flight is on
-				-- (no fixed pause, and no second double jump that would switch flight off again)
-				local deadline = os.clock() + 1.6
-				while alive() and os.clock() < deadline do
-					if isFlying(hum, hrp) then
-						jumpMethod = name
-						return true
-					end
-				end
-				if not alive() then return false end
-				task.wait(1) -- land / let the skill become ready, then try the next way
-			end
-		end
-		return false
-	end
-
-	local function buildRoute(from, to)
-		-- One destination only: no randomized bends, side offsets, or extra approach points.
-		-- Noclip is enabled for the flight, so the character can take the shortest line.
-		return { to }
-	end
-
-	-- Obstacle avoidance: only solid parts count, players / NPCs are ignored
-	local function solidFilter(params)
-		local ignore = {}
-		for _, p in ipairs(Players:GetPlayers()) do
-			if p.Character then table.insert(ignore, p.Character) end
-		end
-		params.FilterType = Enum.RaycastFilterType.Exclude
-		params.FilterDescendantsInstances = ignore
-		params.RespectCanCollide = true
-		return params
-	end
-
-	local function isClear(from, dir, length, params)
-		local ok, hit = pcall(function()
-			return workspace:Spherecast(from, CONFIG.FLY_AVOID_RADIUS, dir * length, params)
-		end)
-		if not ok then hit = workspace:Raycast(from, dir * length, params) end
-		if hit then return false, hit.Distance end
-		return true, length
-	end
-
-	-- { turn sideways, tilt up }, smallest change of course first
-	local AVOID_ANGLES = {
-		{ 0, 25 }, { 30, 0 }, { -30, 0 }, { 30, 25 }, { -30, 25 }, { 0, 50 },
-		{ 60, 0 }, { -60, 0 }, { 60, 35 }, { -60, 35 }, { 0, 75 },
-		{ 95, 15 }, { -95, 15 }, { 135, 35 }, { -135, 35 }, { 0, -35 },
-	}
-
-	local function steerAround(pos, want, length, params, side)
-		local clear, free = isClear(pos, want, length, params)
-		if clear then return want, false, side end
-		local flat = Vector3.new(want.X, 0, want.Z)
-		flat = flat.Magnitude > 0.001 and flat.Unit or Vector3.new(0, 0, -1)
-		local pitch = math.asin(math.clamp(want.Y, -1, 1))
-		local bestDir, bestFree = want, free
-		for _, a in ipairs(AVOID_ANGLES) do
-			-- "side" keeps picking the same way around, so it does not wobble left / right
-			local turned = CFrame.Angles(0, math.rad(a[1] * side), 0):VectorToWorldSpace(flat)
-			local tilt = math.clamp(pitch + math.rad(a[2]), -1.37, 1.37)
-			local dir = turned * math.cos(tilt) + Vector3.new(0, math.sin(tilt), 0)
-			local ok, d = isClear(pos, dir, length, params)
-			if ok then
-				if a[1] ~= 0 then side = (a[1] * side > 0) and 1 or -1 end
-				return dir, true, side
-			end
-			if d > bestFree then bestDir, bestFree = dir, d end
-		end
-		return Vector3.new(bestDir.X, bestDir.Y + 1, bestDir.Z).Unit, true, side -- boxed in: climb
-	end
-
-	-- move route points that landed inside terrain / buildings up into open air
-	local function liftIntoOpenAir(route)
-		local params = solidFilter(OverlapParams.new())
-		for i = 1, #route - 1 do
-			for _ = 1, 12 do
-				if #workspace:GetPartBoundsInRadius(route[i], CONFIG.FLY_AVOID_RADIUS * 2, params) == 0 then break end
-				route[i] += Vector3.new(0, 25, 0)
-			end
-		end
-		return route
-	end
-
-	-- Walk-in paths: recorded by walking from outside a door to the training spot
-	local PATH_FILE = "RYU_FlyPaths.json"
-	local paths = {} -- spot name -> { {x, y, z}, ... }
-	pcall(function()
-		if isfile(PATH_FILE) then
-			local data = HttpService:JSONDecode(readfile(PATH_FILE))
-			if type(data) == "table" then paths = data end
-		end
-	end)
-
-	local function getPath(spotName)
-		local raw = paths[spotName]
-		if type(raw) ~= "table" or #raw < 2 then return nil end
-		local list = {}
-		for _, p in ipairs(raw) do
-			table.insert(list, Vector3.new(p[1], p[2], p[3]))
-		end
-		return list
-	end
-
-	local recording = nil
-
-	-- first call starts recording for the selected area, second call saves it
-	QUEST_API.toggleFlyPathRecord = function(onChanged)
-		if recording then
-			recording.stop = true
-			return
-		end
-		if statFarmEnabled then
-			pushLog("Record path: turn Auto Farm Stats OFF first")
-			return
-		end
-		local opt = getSelectedStatOption()
-		local char = player.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		if not (hum and hrp and hum.Health > 0) then return end
-		local rec = { stop = false }
-		recording = rec
-		onChanged(true)
-		pushLog("Recording path to " .. opt.SpotName .. ": walk through the door to the spot, then press Stop")
-		local normalSpeed = hum.WalkSpeed
-		task.spawn(function()
-			local points = {}
-			local function add()
-				local p = hrp.Position
-				local last = points[#points]
-				if not last or (p - Vector3.new(last[1], last[2], last[3])).Magnitude >= 4 then
-					table.insert(points, { p.X, p.Y, p.Z })
-				end
-			end
-			while not rec.stop and isCurrent() and player.Character == char and hum.Health > 0 and #points < 300 do
-				hum.WalkSpeed = CONFIG.FLY_WALK_SPEED
-				add()
-				task.wait(0.1)
-			end
-			if hum.Parent then hum.WalkSpeed = normalSpeed end
-			local intact = player.Character == char and hum.Health > 0
-			if intact then add() end
-			recording = nil
-			onChanged(false)
-			if not intact or #points < 2 then
-				pushLog("Record path: nothing saved")
-				return
-			end
-			paths[opt.SpotName] = points
-			local saved = pcall(function() writefile(PATH_FILE, HttpService:JSONEncode(paths)) end)
-			pushLog(string.format("Path to %s saved (%d points)%s", opt.SpotName, #points, saved and "" or " for this session only"))
-		end)
-	end
-
-	local function walkPath(hum, hrp, path, alive)
-		local oldSpeed = hum.WalkSpeed
-		local reached = true
-		local i = 1
-		while i <= #path and reached and alive() do
-			local point, nextPoint = path[i], path[i + 1]
-			local isDoor = nextPoint ~= nil and (nextPoint - point).Magnitude > CONFIG.FLY_DOOR_JUMP
-			local target = point
-			if isDoor and i > 1 then
-				-- keep walking into the door until it takes you through
-				local ahead = point - path[i - 1]
-				ahead = Vector3.new(ahead.X, 0, ahead.Z)
-				if ahead.Magnitude > 0.1 then target = point + ahead.Unit * 8 end
-			end
-			local started, jumped = os.clock(), false
-			while alive() do
-				hum.WalkSpeed = CONFIG.FLY_WALK_SPEED
-				if isDoor and (hrp.Position - nextPoint).Magnitude < CONFIG.FLY_DOOR_JUMP then
-					break -- we are through
-				end
-				hum:MoveTo(target)
-				local offset = target - hrp.Position
-				if not isDoor and Vector3.new(offset.X, 0, offset.Z).Magnitude <= (i == #path and 3 or 4) and math.abs(offset.Y) < 10 then break end
-				local took = os.clock() - started
-				if took > 2 and not jumped then
-					hum.Jump, jumped = true, true
-				elseif took > 7 then
-					reached = false
-					break
-				end
-				RunService.Heartbeat:Wait()
-			end
-			if isDoor and reached and alive() then
-				hum:MoveTo(hrp.Position)
-				task.wait(0.6) -- let the area behind the door load
-			end
-			i += 1
-		end
-		if hum.Parent then
-			hum.WalkSpeed = oldSpeed
-			hum:MoveTo(hrp.Position)
-		end
-		return reached and alive()
-	end
-
-	local PathfindingService = game:GetService("PathfindingService")
-
-	-- Walks like a player: follows a computed path, jumps over low obstacles,
-	-- steps aside and re-routes when it gets stuck.
-	local function obstacleAhead(hrp, dir)
-		local params = solidFilter(RaycastParams.new())
-		local feet = hrp.Position - Vector3.new(0, 2, 0)
-		if not workspace:Raycast(feet, dir * 3.5, params) then return false, false end
-		local overHead = workspace:Raycast(feet + Vector3.new(0, 5, 0), dir * 3.5, params)
-		return true, overHead == nil -- something is in the way; can it be jumped over?
-	end
-
-	local function walkSmart(hum, hrp, target, alive, tol)
-		tol = tol or 4
-		local started, attempts = os.clock(), 0
-		local sideSign = rng:NextInteger(0, 1) * 2 - 1
-		local function offset()
-			local d = target - hrp.Position
-			return Vector3.new(d.X, 0, d.Z).Magnitude, math.abs(d.Y)
-		end
-		while alive() and os.clock() - started < 120 do
-			local fd, dy = offset()
-			if fd <= tol and dy < 12 then
-				hum:MoveTo(hrp.Position)
-				return true
-			end
-			attempts += 1
-			if attempts > 40 then break end
-
-			local waypoints, blocked, conn
-			local path = PathfindingService:CreatePath({ AgentRadius = 2.5, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 5 })
-			local okc = pcall(function() path:ComputeAsync(hrp.Position, target) end)
-			if okc and path.Status == Enum.PathStatus.Success then
-				waypoints = path:GetWaypoints()
-				conn = path.Blocked:Connect(function() blocked = true end)
-			else
-				-- no route known: head straight for it, the stuck handling below finds a way around
-				waypoints = { { Position = target, Action = Enum.PathWaypointAction.Walk } }
-			end
-
-			for idx, wp in ipairs(waypoints) do
-				if not alive() or blocked then break end
-				if not (idx == 1 and #waypoints > 1) then
-					if wp.Action == Enum.PathWaypointAction.Jump then hum.Jump = true end
-					local lastP, lastProgress, jumpedAt = hrp.Position, os.clock(), 0
-					while alive() and not blocked do
-						local d = wp.Position - hrp.Position
-						local flat = Vector3.new(d.X, 0, d.Z)
-						if flat.Magnitude < 3.2 then break end
-						hum:MoveTo(wp.Position)
-						if hum.FloorMaterial ~= Enum.Material.Air and flat.Magnitude > 0.1 then
-							local hit, jumpable = obstacleAhead(hrp, flat.Unit)
-							if hit and jumpable and os.clock() - jumpedAt > 0.8 then
-								hum.Jump = true
-								jumpedAt = os.clock()
-							end
-						end
-						if (hrp.Position - lastP).Magnitude > 1 then
-							lastP, lastProgress = hrp.Position, os.clock()
-						end
-						local stalled = os.clock() - lastProgress
-						if stalled > 0.7 and os.clock() - jumpedAt > 1 then
-							hum.Jump = true
-							jumpedAt = os.clock()
-						end
-						if stalled > 1.6 then
-							-- still stuck: step to the side, then plan a fresh route
-							local right = Vector3.new(-flat.Z, 0, flat.X)
-							right = right.Magnitude > 0.1 and right.Unit or Vector3.new(1, 0, 0)
-							hum:MoveTo(hrp.Position + right * sideSign * 9)
-							sideSign = -sideSign
-							local t0 = os.clock()
-							while alive() and os.clock() - t0 < 0.7 do RunService.Heartbeat:Wait() end
-							blocked = true
-							break
-						end
-						RunService.Heartbeat:Wait()
-					end
-				end
-			end
-			if conn then conn:Disconnect() end
-		end
-		if hum.Parent then hum:MoveTo(hrp.Position) end
-		local fd, dy = offset()
-		return alive() and fd <= tol * 2 and dy < 12
-	end
-
-	local camDir = nil
-	local CAMERA_BIND = "RYUFlyCamera"
-
-	local function startCamera(hrp)
-		camDir = workspace.CurrentCamera.CFrame.LookVector
-		RunService:BindToRenderStep(CAMERA_BIND, Enum.RenderPriority.Camera.Value + 1, function()
-			local cam = workspace.CurrentCamera
-			if not (camDir and hrp.Parent) then return end
-			cam.CameraType = Enum.CameraType.Scriptable
-			local pos = hrp.Position - camDir * 16
-			cam.CFrame = CFrame.lookAt(pos, pos + camDir)
-		end)
-	end
-
-	local function stopCamera()
-		camDir = nil
-		RunService:UnbindFromRenderStep(CAMERA_BIND)
-	end
-
-	-- keeps a direction away from straight up / down so the camera cannot spin
-	local function clampDir(d, fallback)
-		local flat = Vector3.new(d.X, 0, d.Z)
-		if flat.Magnitude < 0.2 then
-			local f = Vector3.new(fallback.X, 0, fallback.Z)
-			flat = (f.Magnitude > 0.01 and f.Unit or Vector3.new(0, 0, -1)) * 0.2
-		end
-		local y = math.clamp(d.Y, -0.98, 0.98)
-		return (flat.Unit * math.sqrt(math.max(0.0001, 1 - y * y)) + Vector3.new(0, y, 0)).Unit
-	end
-
-	-- The player's own flying speed (studs/second), measured once by flying forward for a moment.
-	local flyBaseSpeed = nil
-	local function measureFlySpeed(hrp, alive)
-		if flyBaseSpeed then return end
-		setForward(true)
-		local t0 = os.clock()
-		local startPos, startT = nil, nil
-		while alive() and os.clock() - t0 < 0.8 do
-			RunService.Heartbeat:Wait()
-			if not startPos and os.clock() - t0 >= 0.3 then -- skip the speeding-up part
-				startPos, startT = hrp.Position, os.clock()
-			end
-		end
-		local measured = 0
-		if startPos and os.clock() - startT > 0.2 then
-			measured = (hrp.Position - startPos).Magnitude / (os.clock() - startT)
-		end
-		releaseKeys()
-		if measured >= 15 then
-			flyBaseSpeed = measured
-			pushLog(string.format("Fly speed: player %d studs/s, using %d%%", math.floor(measured + 0.5), math.floor(CONFIG.FLY_SPEED_PERCENT * 100 + 0.5)))
-		else
-			pushLog("Fly speed: could not measure, using " .. tostring(CONFIG.FLY_SPEED) .. " studs/s")
-		end
-	end
-
-	-- Flies toward "goal" and returns true when it is reached.
-	-- lock = { target, lockDist, tweenDist }: once the character is within lockDist of the area (about 80% of the
-	-- trip flown) the remaining route points are dropped, the camera locks straight onto the area and the flight
-	-- ends tweenDist studs away (15-30) so a tween can finish the job. Returns true, "lock" in that case.
-	local function flyTo(hrp, goal, radius, alive, passThrough, lock)
-		local look = camDir or workspace.CurrentCamera.CFrame.LookVector
-		local yaw = math.atan2(-look.X, -look.Z)
-		local pitch = math.asin(math.clamp(look.Y, -0.98, 0.98))
-		local aim = look
-		local startDir = goal - hrp.Position
-		local best, bestAt = math.huge, os.clock()
-		local lastPos, speed, pulse, idle = hrp.Position, 50, 0, 0
-		local params, nextScan = nil, 0
-		local steer, avoiding, side, avoidTime = nil, false, rng:NextInteger(0, 1) * 2 - 1, 0
-		local locked = false
-
-		while alive() do
-			local dt = math.max(RunService.RenderStepped:Wait(), 1 / 240)
-			if not alive() then break end
-			local pos = hrp.Position
-
-			if lock and not locked and (lock.target - pos).Magnitude <= lock.lockDist then
-				locked = true
-				best, bestAt = math.huge, os.clock()
-			end
-			local gGoal = locked and lock.target or goal
-			local gRadius = locked and lock.tweenDist or radius
-			local gPass = passThrough and not locked
-
-			local step = pos - lastPos
-			local moved = step.Magnitude / dt
-			speed += (moved - speed) * 0.2
-			-- closest we came to the goal during this frame (fast flight can jump right past it)
-			local t = step.Magnitude > 0.001 and math.clamp((gGoal - lastPos):Dot(step) / step:Dot(step), 0, 1) or 0
-			local passedBy = (lastPos + step * t - gGoal).Magnitude
-			lastPos = pos
-
-			local delta = gGoal - pos
-			local dist = delta.Magnitude
-			local reach = gPass and math.max(gRadius, speed * 0.25) or gRadius
-			local overshot = gPass and startDir:Dot(delta) < 0 and dist < math.max(120, speed * 0.6)
-			if dist <= reach or passedBy <= reach or overshot then
-				if not gPass then releaseKeys() end
-				return true, locked and "lock" or nil
-			end
-
-			-- Keep a stable heading straight at the current target. Temporary noclip
-			-- prevents walls/buildings from causing repeated obstacle-avoidance detours.
-			local want = delta.Unit
-			if locked and not avoiding then
-				-- locked on: the camera points straight at the area, no sideways swinging
-				aim = clampDir(aim:Lerp(delta.Unit, math.min(1, dt * 14)), aim)
-				yaw = math.atan2(-aim.X, -aim.Z)
-				pitch = math.asin(math.clamp(aim.Y, -0.98, 0.98))
-			else
-				-- turn by limited angles; nearly straight up / down keeps the heading, so the view cannot spin
-				local wantFlat = Vector3.new(want.X, 0, want.Z).Magnitude
-				if wantFlat > 0.22 then
-					local diff = (math.atan2(-want.X, -want.Z) - yaw + math.pi) % (2 * math.pi) - math.pi
-					local limit = math.rad(CONFIG.FLY_CAM_TURN) * dt
-					yaw += math.clamp(diff * math.min(1, dt * 6), -limit, limit)
-				end
-				local wantPitch = math.clamp(math.asin(math.clamp(want.Y, -1, 1)), -1.38, 1.38)
-				local tiltLimit = math.rad(CONFIG.FLY_CAM_TILT) * dt
-				pitch += math.clamp((wantPitch - pitch) * math.min(1, dt * 6), -tiltLimit, tiltLimit)
-				aim = Vector3.new(-math.sin(yaw) * math.cos(pitch), math.sin(pitch), -math.cos(yaw) * math.cos(pitch))
-			end
-			camDir = aim
-
-			if CONFIG.FLY_LOCK_CAMERA == false then
-				-- camera stays free: move only the character toward the goal (steering around obstacles)
-				local driveSpeed = flyBaseSpeed and (flyBaseSpeed * CONFIG.FLY_SPEED_PERCENT) or CONFIG.FLY_SPEED
-				local stepLen = math.min(driveSpeed * dt, math.max(0, dist - gRadius * 0.5))
-				local newPos = pos + want * stepLen
-				local faceFlat = Vector3.new(want.X, 0, want.Z)
-				if faceFlat.Magnitude < 0.05 then faceFlat = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z) end
-				if faceFlat.Magnitude < 0.05 then faceFlat = Vector3.new(0, 0, -1) end
-				hrp.AssemblyLinearVelocity = Vector3.zero
-				hrp.CFrame = CFrame.lookAt(newPos, newPos + faceFlat.Unit)
-				idle = 0
-			else
-				-- tap instead of hold when close, so fast flyers do not overshoot
-				pulse += math.clamp(dist / math.max(1, speed * 0.4), 0.15, 1)
-				local press = pulse >= 1
-				if press then pulse -= 1 end
-				-- do not push on while the camera still points into something close
-				local aligned = aim:Dot(want) > 0.85 or (not avoiding and isClear(pos, aim, 25, params))
-				setForward(press and aligned)
-
-				-- no movement at all while pushing forward: switch to dragging the thumbstick
-				if aligned and moved < 3 then idle += dt else idle = 0 end
-				if idle > 1.2 and not useStick and UserInputService.TouchEnabled then
-					useStick, idle = true, 0
-					bestAt = os.clock()
-				end
-
-			end
-
-			-- going around something may take you further away for a while, that is not "stuck"
-			if avoiding and moved > 10 and avoidTime < 8 then
-				avoidTime += dt
-				bestAt = os.clock()
-			end
-			if dist < best - 3 then
-				best, bestAt = dist, os.clock()
-			elseif os.clock() - bestAt > 4 then
-				releaseKeys()
-				return false -- stuck on something
-			end
-		end
-		releaseKeys()
-		return false
-	end
-
-	-- Smooth tween over the last 15-30 studs, with the camera held on the area
-	local function tweenInto(hrp, spot, alive)
-		releaseKeys()
-		local dist = (spot - hrp.Position).Magnitude
-		if camDir and dist > 0.5 then camDir = clampDir((spot - hrp.Position).Unit, camDir) end
-		local goalCF = CFrame.new(spot) * hrp.CFrame.Rotation
-		local info = TweenInfo.new(math.clamp(dist / 14, 0.7, 2.4), Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-		local tw = TweenService:Create(hrp, info, { CFrame = goalCF })
-		local done = false
-		local conn = tw.Completed:Connect(function() done = true end)
-		tw:Play()
-		while alive() and not done do
-			hrp.AssemblyLinearVelocity = Vector3.zero
-			RunService.Heartbeat:Wait()
-		end
-		conn:Disconnect()
-		if not done then tw:Cancel() end
-		hrp.AssemblyLinearVelocity = Vector3.zero
-		return done and alive()
-	end
-
-	-- Arrived: press jump ONCE to drop down, then wait until the character really stands on something
-	local function unfly(hum, hrp, alive)
-		if not alive() then return false end
-		if hum.FloorMaterial == Enum.Material.Air then
-			singleJump() -- one jump only, no repeating
-		end
-		local by = os.clock() + 6
-		while alive() and os.clock() < by do
-			if hum.FloorMaterial ~= Enum.Material.Air then
-				task.wait(0.2)
-				return alive()
-			end
-			task.wait(0.1)
-		end
-		return alive() and hum.FloorMaterial ~= Enum.Material.Air
-	end
-
-	-- One trip. target = { Kind = "stat" | "npc", Ref, Name, SpotName, Position, Category }
-	-- attempt = which try this is; a failed trip is retried, then falls back to a teleport so the farm never stalls
-	local function runTrip(target, spawnRange, attempt, invis)
-		attempt = attempt or 1
-		local char = player.Character
-		if not (target and char) then return end
-		if activeChar == char and activeTarget == target and activeAlive and activeAlive() then return end -- already on the way
-
-		serial += 1
-		local mine = serial
-		activeChar, activeTarget, activeAlive = char, target, nil
-		releaseKeys()
-		stopCamera()
-		if target.Kind == "stat" then QUEST_API.statReady = false else QUEST_API.npcReady = false end
-		local npcWasOn = npcFarmEnabled
-
-		task.spawn(function()
-			local hum = char:WaitForChild("Humanoid", 8)
-			local hrp = char:WaitForChild("HumanoidRootPart", 8)
-			local function wanted()
-				if target.Kind == "npc" then
-					return npcFarmEnabled and CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and not DT.enabled and getSelectedNpcSpot() == target.Ref
-				end
-				return statFarmEnabled and CONFIG.FLY_TO_STAT and not DT.enabled
-					and (npcWasOn or not npcFarmEnabled) and getSelectedStatOption() == target.Ref
-			end
-			local function alive()
-				return mine == serial and isCurrent() and wanted()
-					and player.Character == char and hum ~= nil and hum.Health > 0
-					and hrp ~= nil and hrp.Parent ~= nil
-			end
-			activeAlive = alive
-
-			local function status(text)
-				if mine ~= serial then return end
-				if target.Kind == "npc" then
-					if QUEST_API.setNpcStatusText then
-						QUEST_API.setNpcStatusText("Target: " .. target.Name .. " (" .. text .. ")")
-					end
-				elseif DT.statLbl then
-					DT.statLbl.Text = target.Name .. "  •  " .. text
-				end
-			end
-
-			-- the tool is only equipped here, once the character is standing on the spot
-			local function finish(spot)
-				if not alive() then return end
-				lastGrindPosition = spot
-				if target.Kind == "stat" then
-					QUEST_API.statReady = true
-					equipTrainingToolForCategory(target.Category)
-				else
-					QUEST_API.npcReady = true
-				end
-				recordGrindState(spot, target.Name, nil)
-				status(target.Kind == "npc" and "Scanning" or "ON")
-				pushLog("Arrived at " .. target.SpotName)
-			end
-
-			local finished, oldCamType = false, nil
-			local noclipConn, noclipOriginal = nil, {}
-			local function startTravelNoclip()
-				if noclipConn then return end
-				for _, part in ipairs(char:GetDescendants()) do
-					if part:IsA("BasePart") then
-						noclipOriginal[part] = part.CanCollide
-						part.CanCollide = false
-					end
-				end
-				noclipConn = RunService.Stepped:Connect(function()
-					if player.Character ~= char then return end
-					for _, part in ipairs(char:GetDescendants()) do
-						if part:IsA("BasePart") then
-							if noclipOriginal[part] == nil then noclipOriginal[part] = part.CanCollide end
-							part.CanCollide = false
-						end
-					end
-				end)
-			end
-			local function stopTravelNoclip()
-				if noclipConn then noclipConn:Disconnect(); noclipConn = nil end
-				for part, wasCollidable in pairs(noclipOriginal) do
-					if part and part.Parent then part.CanCollide = wasCollidable end
-				end
-				table.clear(noclipOriginal)
-			end
-			local ok, err = pcall(function()
-				-- pause before taking off (a longer random pause after dying)
-				local w = spawnRange or CONFIG.FLY_SPAWN_WAIT
-				local delay = rng:NextNumber(w[1], w[2])
-				if spawnRange then
-					status(string.format("waiting %ds before flying back", math.floor(delay + 0.5)))
-					pushLog(string.format("Waiting %ds before flying back to %s", math.floor(delay + 0.5), target.SpotName))
-				end
-				local t0 = os.clock()
-				while alive() and os.clock() - t0 < delay do task.wait(0.2) end
-				if not alive() then return end
-				-- respawned and heading back to the spot: fire Invisibility (once)
-				if invis then
-					invis = false
-					fireInvisibility()
-				end
-
-				local isBT = target.Category == "BT"
-				local door = isBT and CONFIG.FLY_DOOR_SPOTS[target.SpotName] == true
-				local known = door and getPath(target.SpotName) or nil
-				local finalSpot = target.Position
-				-- 1B / 100B / 10T BT: fly to the spot outside the door, tween in to the selected area, then unfly.
-				-- Other BT areas: fly just above the spot, drop down and walk the rest.
-				local approach = door and CONFIG.BT_FLY_POINT or target.Position
-				local HOVER = Vector3.new(0, 5, 0) -- stop a few studs above the spot: flight stays detectable, we drop onto it
-				local flyGoal = door and (approach + HOVER) or (isBT and (approach + Vector3.new(0, 20, 0)) or (target.Position + HOVER))
-
-				-- door areas: if we already stand on the walk route (inside), skip flying and walk the remaining steps
-				local steps = door and CONFIG.BT_WALK_ROUTE[target.SpotName] or nil
-				local firstStep, skipFly = 1, false
-				if steps then
-					for k = #steps, 1, -1 do
-						if (hrp.Position - steps[k]).Magnitude <= 20 then
-							firstStep, skipFly = k + 1, true
-							break
-						end
-					end
-				end
-
-				if (hrp.Position - finalSpot).Magnitude <= 20 then
-					finish(finalSpot)
-					finished = true
-					return
-				end
-
-				if not skipFly then
-				hum:UnequipTools() -- nothing in hand while flying
-				status("taking off")
-				if not startFlight(hum, hrp, alive) then
-					if alive() then pushLog("Fly: could not start flying (is flight unlocked?)") end
-					return
-				end
-				-- Enable noclip only after the game's double-jump flight has activated.
-				startTravelNoclip()
-				oldCamType = workspace.CurrentCamera.CameraType
-				if target.Kind ~= "npc" and CONFIG.FLY_LOCK_CAMERA ~= false then
-					startCamera(hrp)
-				else
-					measureFlySpeed(hrp, alive) -- first trip only
-					if not alive() then return end
-				end
-
-				local route = buildRoute(hrp.Position, flyGoal)
-				liftIntoOpenAir(route)
-				local lock = {
-					target = flyGoal,
-					tweenDist = rng:NextNumber(CONFIG.FLY_TWEEN_RANGE[1], CONFIG.FLY_TWEEN_RANGE[2]),
-				}
-				lock.lockDist = math.max((flyGoal - hrp.Position).Magnitude * (1 - CONFIG.FLY_LOCK_AT), lock.tweenDist + 25)
-				pushLog(string.format("Flying to %s", target.SpotName))
-
-				local stuck, i, reached = 0, 1, false
-				while i <= #route and alive() do
-					status(string.format("flying %d/%d", i, #route))
-					local last = i == #route
-					local done, mode = flyTo(hrp, route[i], last and lock.tweenDist or 30, alive, not last, lock)
-					if done then
-						if mode == "lock" or last then
-							reached = true
-							break
-						end
-						i += 1
-					elseif alive() then
-						stuck += 1
-						if stuck > 6 then
-							pushLog("Fly: gave up, route keeps getting blocked")
-							return
-						end
-						if not isFlying(hum, hrp) and not startFlight(hum, hrp, alive) then return end
-						-- climb over whatever is in the way (no random sideways jumps), then carry on
-						table.insert(route, i, hrp.Position + Vector3.new(0, 60 + stuck * 15, 0))
-					end
-				end
-				if not (reached and alive()) then return end
-
-				-- last 15-30 studs: smooth tween, camera stays locked on the area
-				status("settling in")
-				if not tweenInto(hrp, flyGoal, alive) then return end
-
-				-- unfly: toggle flight off until the game really stopped flying, then wait until we stand on the ground
-				releaseKeys()
-				status("landing")
-				if not unfly(hum, hrp, alive) then
-					if alive() then pushLog("Fly: could not stop flying") end
-					return
-				end
-				stopTravelNoclip()
-
-				stopCamera()
-				local cam = workspace.CurrentCamera
-				cam.CameraType = Enum.CameraType.Custom
-				cam.CameraSubject = hum
-				oldCamType = nil
-				end
-
-				if door and steps then
-					-- walk the route step by step; walkSmart jumps over obstacles and re-routes when stuck
-					for k = firstStep, #steps do
-						status(string.format("walking %d/%d", k, #steps))
-						local okWalk = walkSmart(hum, hrp, steps[k], alive, 3)
-						if not okWalk and alive() then
-							pushLog(string.format("Walk: step %d blocked, trying again", k))
-							okWalk = walkSmart(hum, hrp, steps[k], alive, 4)
-						end
-						if not okWalk then
-							if alive() then pushLog("Fly: could not walk to " .. target.SpotName) end
-							return
-						end
-					end
-				elseif isBT and not door then
-					status("walking")
-					if not walkSmart(hum, hrp, approach, alive, 3) then
-						if alive() then pushLog("Fly: could not walk to " .. target.SpotName) end
-						return
-					end
-				end
-
-				-- only now, flight is off and we are standing on the spot: equip the tool
-				task.wait(0.4)
-				finish(finalSpot)
-				finished = true
-			end)
-
-			stopTravelNoclip()
-			if mine == serial then
-				releaseKeys()
-				stopCamera()
-			end
-			if oldCamType and mine == serial then
-				workspace.CurrentCamera.CameraType = Enum.CameraType.Custom
-				if hum and player.Character == char then workspace.CurrentCamera.CameraSubject = hum end
-			end
-			if not ok then pushLog("Fly error: " .. tostring(err)) end
-
-			local retry = false
-			if not finished and mine == serial and alive() then
-				if attempt < 3 then
-					retry = true
-				else
-					-- flying keeps failing: do not leave the farm stopped, teleport back to the area
-					pushLog("Fly: could not fly to " .. target.SpotName .. ", teleporting instead")
-					teleportOnceToPosition(target.Position, target.Kind == "npc" and CONFIG.NPC_INSTANT_TP)
-					task.wait(0.5)
-					finish(target.Position)
-					finished = true
-				end
-			elseif not finished and mine == serial and target.Kind == "stat" and not statFarmEnabled and DT.statLbl then
-				DT.statLbl.Text = target.Name .. " (OFF)"
-			end
-			if mine == serial then activeChar, activeTarget, activeAlive = nil, nil, nil end
-			if retry then
-				pushLog(string.format("Fly: trying again (%d/3)", attempt + 1))
-				task.wait(rng:NextNumber(3, 6)) -- the flight skill may still be recharging after a respawn
-				runTrip(target, nil, attempt + 1, invis)
-			end
-		end)
-	end
-
-	local targets = {}
 
 	QUEST_API.flyToStat = function()
 		local opt = getSelectedStatOption()
-		if not opt then return end
-		local t = targets[opt]
-		if not t then
-			t = { Kind = "stat", Ref = opt, Name = opt.Name, SpotName = opt.SpotName, Position = opt.Position, Category = opt.Category }
-			targets[opt] = t
+		if not opt then return false end
+		local target = { Kind = "stat", Name = opt.Name }
+		QUEST_API.statReady = false
+		setTravelStatus(target, "Tweening")
+		local arrived = tweenCharacterToPosition(opt.Position)
+		QUEST_API.statReady = arrived == true
+		if arrived then
+			equipTrainingToolForCategory(opt.Category)
+			recordGrindState(opt.Position, opt.SpotName, nil)
+			setTravelStatus(target, "ON")
+		else
+			setTravelStatus(target, "Tween blocked / stopped")
 		end
-		runTrip(t, nil, 1, takeRespawnFlag())
+		return arrived
 	end
 
-	-- afterDeath = wait a random NPC_DEATH_WAIT (5-15s) before flying back
 	QUEST_API.flyToNpc = function(afterDeath)
-		if CONFIG.NPC_INSTANT_TP then return end
 		local spot = getSelectedNpcSpot()
-		if not spot then return end
-		local t = targets[spot]
-		if not t then
-			t = { Kind = "npc", Ref = spot, Name = spot.Name, SpotName = spot.Name, Position = spot.Position + CONFIG.SPOT_OFFSET, Category = "NPC" }
-			targets[spot] = t
+		if not spot then return false end
+		if afterDeath then
+			local delayRange = CONFIG.NPC_DEATH_WAIT or { 5, 15 }
+			task.wait(math.random(math.floor(delayRange[1]), math.floor(delayRange[2])))
 		end
-		runTrip(t, afterDeath and CONFIG.NPC_DEATH_WAIT or nil, 1, takeRespawnFlag())
+		local pos = spot.Position + CONFIG.SPOT_OFFSET
+		local target = { Kind = "npc", Name = spot.Name }
+		QUEST_API.npcReady = false
+		setTravelStatus(target, "Tweening")
+		local arrived = tweenCharacterToPosition(pos)
+		QUEST_API.npcReady = arrived == true
+		if arrived then
+			recordGrindState(pos, spot.Name, nil)
+			setTravelStatus(target, "Scanning")
+		else
+			setTravelStatus(target, "Tween blocked / stopped")
+		end
+		return arrived
 	end
 
-	-- Cancel any already-running NPC flight/tween immediately when Instant NPC TP is enabled.
-	QUEST_API.cancelNpcTravel = function()
-		if activeTarget and activeTarget.Kind == "npc" then
-			serial += 1
-			activeChar, activeTarget, activeAlive = nil, nil, nil
-			releaseKeys()
-			stopCamera()
-		end
-	end
-
-	-- Used by Auto Sath Quest (Psychic training): hover with the game's own flight, through the same takeoff / landing
-	-- code the trips use (startFlight / isFlying / unfly). Never runs while a trip is flying.
-	QUEST_API.flightBusy = function()
-		return activeChar ~= nil and activeChar == player.Character and activeAlive ~= nil and activeAlive() == true
-	end
-	local function hoverParts()
-		local char = player.Character
-		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local hrp = char and char:FindFirstChild("HumanoidRootPart")
-		if hum and hrp and hum.Health > 0 then return char, hum, hrp end
-		return nil
-	end
-	local function hoverAlive(char, hum, hrp)
-		return function()
-			return isCurrent() and player.Character == char and hum.Health > 0 and hrp.Parent ~= nil and not QUEST_API.flightBusy()
-		end
-	end
-	QUEST_API.isFlying = function()
-		local char, hum, hrp = hoverParts()
-		return char ~= nil and isFlying(hum, hrp)
-	end
+	QUEST_API.cancelNpcTravel = cancelCharacterTravel
+	QUEST_API.flightBusy = function() return false end
+	QUEST_API.isFlying = function() return false end
 	QUEST_API.startHover = function()
-		local char, hum, hrp = hoverParts()
-		if not char or QUEST_API.flightBusy() then return false end
-		return startFlight(hum, hrp, hoverAlive(char, hum, hrp)) == true
+		return false -- hover/flight is intentionally unavailable in Tween-only mode
 	end
 	QUEST_API.stopHover = function()
-		local char, hum, hrp = hoverParts()
-		if not char or QUEST_API.flightBusy() then return false end
-		if not isFlying(hum, hrp) then return true end
-		return unfly(hum, hrp, hoverAlive(char, hum, hrp))
+		return true
 	end
-
-	-- Safety net: after a death (or any missed respawn event) a running farm that is not at its area
-	-- and has no trip in progress gets sent back to the selected area.
-	task.spawn(function()
-		while isCurrent() do
-			task.wait(2)
-			local char = player.Character
-			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			local busy = activeChar == char and activeAlive and activeAlive()
-			if hum and hum.Health > 0 and not busy and not DT.enabled then
-				if npcFarmEnabled and CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and not QUEST_API.npcReady then
-					QUEST_API.flyToNpc(true)
-				elseif statFarmEnabled and not npcFarmEnabled and CONFIG.FLY_TO_STAT and not QUEST_API.statReady then
-					QUEST_API.flyToStat()
-				end
-			end
-		end
-	end)
+	QUEST_API.toggleFlyPathRecord = function(onChanged)
+		if onChanged then pcall(onChanged, false) end
+		pushLog("Door path recording is unavailable in Tween-only mode; configured BT waypoint tweens remain enabled")
+		return false
+	end
 end
 
-local function applySelectedStat(shouldTeleport)
+local function applySelectedStat(shouldTravel)
 	local opt = getSelectedStatOption()
 	if not opt then return end
 	-- Only picking an area (farm OFF): no travel and no tool, nothing is equipped just by selecting.
-	if not (shouldTeleport and statFarmEnabled) then return end
-	if CONFIG.FLY_TO_STAT then
-		recordGrindState(opt.Position, opt.Name, nil)
-		QUEST_API.flyToStat() -- equips the tool after landing
+	if not (shouldTravel and statFarmEnabled) then return end
+	QUEST_API.statReady = false
+	local arrived = tweenCharacterToPosition(opt.Position)
+	QUEST_API.statReady = arrived == true
+	if not arrived then
+		pushLog("Stat travel blocked or cancelled; farming has not started at the target")
 		return
 	end
-	teleportOnceToPosition(opt.Position)
-	QUEST_API.statReady = true
 	equipTrainingToolForCategory(opt.Category)
 	recordGrindState(opt.Position, opt.Name, nil)
 end
@@ -2744,7 +1865,7 @@ local function requestRespawn(deadChar)
 			pcall(function()
 				for _, d in ipairs(ReplicatedStorage:GetDescendants()) do
 					if d:IsA("RemoteEvent") and string.find(string.lower(d.Name), "respawn", 1, true) then
-						d:FireServer()
+						d:FireServer() -- [RISKY] game respawn remote
 					end
 				end
 			end)
@@ -2753,22 +1874,22 @@ local function requestRespawn(deadChar)
 	end
 end
 
--- Teleports back to info.Position and re-equips info.ToolName, retrying because games
+-- Tweens back to info.Position and re-equips info.ToolName, retrying because games
 -- often move the player to spawn / fill the Backpack a moment after the character loads.
 local function returnToSpot(info)
 	returnSerial += 1
 	local mySerial = returnSerial
 	suppressSampleUntil = os.clock() + (info.Long and 14 or 6)
 
-	-- NPC farm: wait a random 5-15s after dying, then fly back (not a teleport)
-	if npcFarmEnabled and CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and QUEST_API.flyToNpc then
+	-- Active farms return through the same TweenService-only path after a respawn.
+	if npcFarmEnabled and QUEST_API.flyToNpc then
 		QUEST_API.npcReady = false
-		QUEST_API.flyToNpc(not info.Long)
+		task.spawn(function() QUEST_API.flyToNpc(not info.Long) end)
 		return
 	end
-	if statFarmEnabled and CONFIG.FLY_TO_STAT then
+	if statFarmEnabled and QUEST_API.flyToStat then
 		QUEST_API.statReady = false
-		QUEST_API.flyToStat()
+		task.spawn(QUEST_API.flyToStat)
 		return
 	end
 
@@ -2790,8 +1911,8 @@ local function returnToSpot(info)
 			local hrp = char and char:FindFirstChild("HumanoidRootPart")
 			if hum and hrp and hum.Health > 0 then
 				if (hrp.Position - info.Position).Magnitude > 20 then
-					char:PivotTo(CFrame.new(info.Position))
-					lastGrindPosition = info.Position
+					local arrived = tweenCharacterToPosition(info.Position)
+					if arrived then lastGrindPosition = info.Position end
 				end
 				if not equipped then
 					local tool = equipToolByName(info.ToolName)
@@ -3004,9 +2125,9 @@ local function collectConfig()
 		MAIN_TRAIN = CONFIG.MAIN_TRAIN,
 		AUTO_TRAIN = CONFIG.AUTO_TRAIN,
 		STEADY_CAMERA = CONFIG.STEADY_CAMERA,
-		FLY_TO_STAT = CONFIG.FLY_TO_STAT,
+		FLY_TO_STAT = false,
 		FLY_SPEED_PERCENT = CONFIG.FLY_SPEED_PERCENT,
-		FLY_TO_NPC = CONFIG.FLY_TO_NPC,
+		FLY_TO_NPC = false,
 		INVISIBILITY = CONFIG.INVISIBILITY,
 		AUTO_FARM_MS = CONFIG.AUTO_FARM_MS,
 		AUTO_FARM_JF = CONFIG.AUTO_FARM_JF,
@@ -3044,7 +2165,7 @@ local function collectConfig()
 		MultiNpcStop2 = npcSpotNameAt(2) or "",
 		MultiNpcStop3 = npcSpotNameAt(3) or "",
 		MultiNpcSlot = multiNpcState.slot,
-		NPC_INSTANT_TP = CONFIG.NPC_INSTANT_TP,
+		NPC_INSTANT_TP = false,
 		NPC_TWEEN_SPEED = CONFIG.NPC_TWEEN_SPEED,
 		StatOption = getSelectedStatOption().Name,
 		StatGoalMode = statGoalMode,
@@ -3123,8 +2244,8 @@ local function loadConfig()
 	end
 	CONFIG.AUTO_TRAIN = bool("AUTO_TRAIN", CONFIG.AUTO_TRAIN)
 	CONFIG.STEADY_CAMERA = bool("STEADY_CAMERA", CONFIG.STEADY_CAMERA)
-	CONFIG.FLY_TO_STAT = bool("FLY_TO_STAT", CONFIG.FLY_TO_STAT)
-	CONFIG.FLY_TO_NPC = bool("FLY_TO_NPC", CONFIG.FLY_TO_NPC)
+	CONFIG.FLY_TO_STAT = false -- never restore legacy flight mode
+	CONFIG.FLY_TO_NPC = false -- never restore legacy flight mode
 	CONFIG.INVISIBILITY = bool("INVISIBILITY", CONFIG.INVISIBILITY)
 	do
 		local mt = str("MAIN_TRAIN", CONFIG.MAIN_TRAIN)
@@ -3159,8 +2280,8 @@ local function loadConfig()
 	end
 	CONFIG.LEG_WEIGHT_NUMBER = math.floor(num("LEG_WEIGHT_NUMBER", 1, 9, CONFIG.LEG_WEIGHT_NUMBER))
 	CONFIG.BT_WEIGHT_NUMBER = math.floor(num("BT_WEIGHT_NUMBER", 1, 4, CONFIG.BT_WEIGHT_NUMBER))
-	CONFIG.NPC_INSTANT_TP = bool("NPC_INSTANT_TP", CONFIG.NPC_INSTANT_TP)
-	CONFIG.NPC_TWEEN_SPEED = math.floor(num("NPC_TWEEN_SPEED", 20, 1500, CONFIG.NPC_TWEEN_SPEED))
+	CONFIG.NPC_INSTANT_TP = false -- saved instant-TP settings are intentionally ignored
+	CONFIG.NPC_TWEEN_SPEED = math.floor(num("NPC_TWEEN_SPEED", 20, 120, CONFIG.NPC_TWEEN_SPEED))
 	if data.GRIND_WEIGHT == "None" or data.GRIND_WEIGHT == "Leg" or data.GRIND_WEIGHT == "Fist" or data.GRIND_WEIGHT == "BT" then
 		CONFIG.GRIND_WEIGHT = data.GRIND_WEIGHT
 	end
@@ -3264,6 +2385,12 @@ if loadConfig() then
 	pushLog("Config loaded: " .. getConfigFileName())
 end
 
+-- Lock all legacy flight / instant character TP switches OFF even when loading an older config.
+CONFIG.FLY_TO_STAT = false
+CONFIG.FLY_TO_NPC = false
+CONFIG.NPC_INSTANT_TP = false
+CONFIG.PSY_FLY_TRAIN = false
+CONFIG.NPC_TWEEN_SPEED = math.clamp(tonumber(CONFIG.NPC_TWEEN_SPEED) or 65, 20, 120)
 -- Keep the respawn-return invisibility skill enabled even if an older config saved it OFF.
 CONFIG.INVISIBILITY = true
 
@@ -3297,7 +2424,13 @@ local gui = makeInstance("ScreenGui", {
 	IgnoreGuiInset = true,
 }, playerGui)
 
+local hopPreviewFollowConnection = nil
+
 gui.Destroying:Connect(function()
+	if hopPreviewFollowConnection then
+		pcall(function() hopPreviewFollowConnection:Disconnect() end)
+		hopPreviewFollowConnection = nil
+	end
 	local preview = genv.RYU_HUB_HOP_RADIUS_PREVIEW
 	if preview and preview.Parent then
 		pcall(function() preview:Destroy() end)
@@ -4026,19 +3159,19 @@ local function addSyncedToggle(page, order, symbol, titleText, descText, cfgKey,
 end
 
 local RESPAWN_DESC = "Respawns you after death (also presses the game's Respawn button / remote if it has one)."
-local RETURN_DESC = "Teleports back to where you were before dying and re-equips your grinding tool."
+local RETURN_DESC = "Uses a TweenService path back to where you were before dying, then re-equips your grinding tool."
 local AUTOEXEC_DESC = "Queues this keyless GitHub source to reload after the next server hop. Uses the same raw URL as your loadstring."
 
 --// 2. MAIN PAGE
 local mainPage = pages["Dashboard"]
-addSyncedToggle(mainPage, 1, "🔄", "Auto Respawn", RESPAWN_DESC, "AUTO_RESPAWN", "Auto Respawn")
-addSyncedToggle(mainPage, 2, "↩", "Return & Re-Equip on Respawn", RETURN_DESC, "RETURN_ON_RESPAWN", "Return & Re-Equip on Respawn")
-local _, setMainAutoExec = makeToggleRow(mainPage, 3, "⚡", "Auto Execute", AUTOEXEC_DESC, CONFIG.AUTO_EXECUTE_ENABLED, function(val)
+addSyncedToggle(mainPage, 1, "🔄", "Auto Respawn [RISKY]", RESPAWN_DESC, "AUTO_RESPAWN", "Auto Respawn")
+addSyncedToggle(mainPage, 2, "↩", "Return & Re-Equip on Respawn [RISKY]", RETURN_DESC, "RETURN_ON_RESPAWN", "Return & Re-Equip on Respawn")
+local _, setMainAutoExec = makeToggleRow(mainPage, 3, "⚡", "Auto Execute [RISKY]", AUTOEXEC_DESC, CONFIG.AUTO_EXECUTE_ENABLED, function(val)
 	setAutoExecuteState(val, false)
 end)
 table.insert(autoExecSetters, setMainAutoExec)
 
-makeToggleRow(mainPage, 15, "👻", "Invisibility",
+makeToggleRow(mainPage, 15, "👻", "Invisibility [RISKY]",
 	"After respawning, fires the Invisibility skill (Skill_Invisible) when heading back to your farm spot.",
 	CONFIG.INVISIBILITY,
 	function(val)
@@ -4048,7 +3181,7 @@ makeToggleRow(mainPage, 15, "👻", "Invisibility",
 )
 
 local questPage = pages["Quest Farming"]
-local _, setAutoSathQuest = makeToggleRow(questPage, 1, "✉", "Auto Sath Quest", "Reads ScreenGui.MainQuestFrame (MaxFrame1-5), parses K/M/B and larger progress suffixes, farms the first visible unfinished quest, then restores your previous farm. Also claims / re-takes Sath's quest.", CONFIG.AUTO_SATH_QUEST, function(val)
+local _, setAutoSathQuest = makeToggleRow(questPage, 1, "✉", "Auto Sath Quest [RISKY]", "Reads ScreenGui.MainQuestFrame (MaxFrame1-5), parses K/M/B and larger progress suffixes, farms the first visible unfinished quest, then restores your previous farm. Also claims / re-takes Sath's quest.", CONFIG.AUTO_SATH_QUEST, function(val)
 	CONFIG.AUTO_SATH_QUEST = val
 	if val then stopAllRequested = false end
 	pushLog("Auto Sath Quest: " .. (val and "ON" or "OFF"))
@@ -4059,7 +3192,7 @@ makeActionRow(mainPage, 5, "■", "Stop All", "Stops active stat, NPC, quest, we
 	if stopAllFarming then stopAllFarming() end
 end)
 
-makeToggleRow(questPage, 2, "⟳", "Auto Quest Idle Recovery", "If FS / BT / PSY / MS / JF stops gaining while Auto Sath Quest is active, re-claims Sath's quest and reapplies the correct farm action.", CONFIG.AUTO_QUEST_IDLE_RECOVERY, function(val)
+makeToggleRow(questPage, 2, "⟳", "Auto Quest Idle Recovery [RISKY]", "If FS / BT / PSY / MS / JF stops gaining while Auto Sath Quest is active, re-claims Sath's quest and reapplies the correct farm action.", CONFIG.AUTO_QUEST_IDLE_RECOVERY, function(val)
 	CONFIG.AUTO_QUEST_IDLE_RECOVERY = val
 	pushLog("Auto Quest Idle Recovery: " .. (val and "ON" or "OFF"))
 end)
@@ -4102,21 +3235,33 @@ makeActionRow(
 	mainPage,
 	8,
 	"⌖",
-	"Re-TP Active Spot",
-	"Teleports once to your currently selected Stat or NPC spot.",
-	"TP Now",
+	"Tween to Active Spot [RISKY]",
+	"Moves with TweenService only to your currently selected Stat or NPC spot. Long moves can be slow or blocked.",
+	"TWEEN",
 	function()
 		if npcFarmEnabled then
 			local spot = getSelectedNpcSpot()
 			local pos = spot.Position + CONFIG.SPOT_OFFSET
-			teleportOnceToPosition(pos, CONFIG.NPC_INSTANT_TP)
-			recordGrindState(pos, spot.Name, nil)
-			pushLog("Re-TP to NPC spot: " .. spot.Name)
+			QUEST_API.npcReady = false
+			local arrived = tweenCharacterToPosition(pos)
+			QUEST_API.npcReady = arrived == true
+			if arrived then
+				recordGrindState(pos, spot.Name, nil)
+				pushLog("Tweened toward NPC spot: " .. spot.Name)
+			else
+				pushLog("Tween to NPC spot was blocked or cancelled")
+			end
 		else
 			local opt = getSelectedStatOption()
-			teleportOnceToPosition(opt.Position)
-			recordGrindState(opt.Position, opt.SpotName, nil)
-			pushLog("Re-TP to stat spot: " .. opt.SpotName)
+			QUEST_API.statReady = false
+			local arrived = tweenCharacterToPosition(opt.Position)
+			QUEST_API.statReady = arrived == true
+			if arrived then
+				recordGrindState(opt.Position, opt.SpotName, nil)
+				pushLog("Tweened toward stat spot: " .. opt.SpotName)
+			else
+				pushLog("Tween to stat spot was blocked or cancelled")
+			end
 		end
 	end
 )
@@ -4755,27 +3900,32 @@ for idx, spot in ipairs(CONFIG.ALL_LOCATIONS) do
 		TextXAlignment = Enum.TextXAlignment.Left,
 	}, row)
 
-	local tpBtn = makeInstance("TextButton", {
+	local tweenBtn = makeInstance("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
 		Position = UDim2.new(1, -12, 0.5, 0),
 		Size = UDim2.fromOffset(78, 28),
 		BackgroundColor3 = C.btnIdle,
 		AutoButtonColor = false,
-		Text = "Teleport",
-		TextColor3 = C.text,
+		Text = "Tween [RISKY]",
+		TextColor3 = Color3.fromRGB(255, 92, 92),
 		TextSize = 11,
 		Font = Enum.Font.GothamBold,
 	}, row)
-	sphere(tpBtn)
-	border(tpBtn)
-	applyButtonHover(tpBtn)
+	sphere(tweenBtn)
+	border(tweenBtn)
+	applyButtonHover(tweenBtn)
 
-	tpBtn.MouseButton1Click:Connect(function()
-		local char = player.Character
-		if char then
-			char:PivotTo(spot.CFrame)
+	tweenBtn.MouseButton1Click:Connect(function()
+		if npcFarmEnabled then QUEST_API.npcReady = false end
+		if statFarmEnabled then QUEST_API.statReady = false end
+		local arrived = tweenCharacterToPosition(spot.CFrame.Position)
+		if npcFarmEnabled then QUEST_API.npcReady = arrived == true end
+		if statFarmEnabled then QUEST_API.statReady = arrived == true end
+		if arrived then
 			recordGrindState(spot.CFrame.Position, spot.Name, nil)
-			pushLog("Teleported to " .. spot.Name)
+			pushLog("Tweened to " .. spot.Name)
+		else
+			pushLog("Tween to " .. spot.Name .. " was blocked or cancelled")
 		end
 	end)
 end
@@ -4805,7 +3955,7 @@ makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(52, 7),
 	Size = UDim2.new(1, -120, 0, 18),
 	BackgroundTransparency = 1,
-	Text = "NPC Farming",
+	Text = "NPC Farming [RISKY]",
 	TextColor3 = C.text,
 	TextSize = 13,
 	Font = Enum.Font.GothamBold,
@@ -4861,13 +4011,10 @@ QUEST_API.npcDropdownRow, QUEST_API.setNpcDropdown = makeSearchDropdownRow(
 		if npcFarmEnabled then
 			local pos = spot.Position + CONFIG.SPOT_OFFSET
 			recordGrindState(pos, spot.Name, nil)
-			if CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and QUEST_API.flyToNpc then
-				QUEST_API.npcReady = false
-				npcTargetStatus.Text = "Target: " .. spot.Name .. " (Flying...)"
-				QUEST_API.flyToNpc(false)
-			else
-				teleportOnceToPosition(pos, CONFIG.NPC_INSTANT_TP)
-			end
+			QUEST_API.npcReady = false
+			local arrived = tweenCharacterToPosition(pos)
+			QUEST_API.npcReady = arrived == true
+			npcTargetStatus.Text = "Target: " .. spot.Name .. (arrived and " (Scanning)" or " (Tween blocked / cancelled)")
 		end
 		pushLog("NPC Spot 1 -> " .. spot.Name)
 		saveNpcSettingsIfAuto()
@@ -4875,7 +4022,7 @@ QUEST_API.npcDropdownRow, QUEST_API.setNpcDropdown = makeSearchDropdownRow(
 )
 
 local _, setMultiNpc = makeToggleRow(
-	farmPage, 3, "⇄", "Multi NPC Farm (Max 3)",
+	farmPage, 3, "⇄", "Multi NPC Farm (Max 3) [RISKY]",
 	"Moves between up to three selected NPC areas, farming each before moving on.",
 	multiNpcState.enabled,
 	function(on)
@@ -4887,16 +4034,10 @@ local _, setMultiNpc = makeToggleRow(
 		lastNpcScanTime = 0
 		if npcFarmEnabled then
 			local spot = getSelectedNpcSpot()
-			if multiNpcState.enabled then
-				teleportOnceToPosition(spot.Position + CONFIG.SPOT_OFFSET, CONFIG.NPC_INSTANT_TP)
-				QUEST_API.npcReady = true
-			elseif CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and QUEST_API.flyToNpc then
-				QUEST_API.npcReady = false
-				QUEST_API.flyToNpc(false)
-			else
-				teleportOnceToPosition(spot.Position + CONFIG.SPOT_OFFSET, CONFIG.NPC_INSTANT_TP)
-				QUEST_API.npcReady = true
-			end
+			QUEST_API.npcReady = false
+			local arrived = tweenCharacterToPosition(spot.Position + CONFIG.SPOT_OFFSET)
+			QUEST_API.npcReady = arrived == true
+			npcTargetStatus.Text = "Target: " .. spot.Name .. (arrived and " (Scanning)" or " (Tween blocked / cancelled)")
 		end
 		pushLog("Multi NPC Farm: " .. (multiNpcState.enabled and "ON" or "OFF"))
 		saveNpcSettingsIfAuto()
@@ -4918,8 +4059,10 @@ local function setMultiNpcSelection(slot, idx, spot)
 	cachedTargetModel, cachedTargetPart = nil, nil
 	lastNpcScanTime = 0
 	if npcFarmEnabled and multiNpcState.enabled and multiNpcState.slot == slot then
-		teleportOnceToPosition(spot.Position + CONFIG.SPOT_OFFSET, CONFIG.NPC_INSTANT_TP)
-		QUEST_API.npcReady = true
+		QUEST_API.npcReady = false
+		local arrived = tweenCharacterToPosition(spot.Position + CONFIG.SPOT_OFFSET)
+		QUEST_API.npcReady = arrived == true
+		npcTargetStatus.Text = "Target: " .. spot.Name .. (arrived and " (Scanning)" or " (Tween blocked / cancelled)")
 	end
 	pushLog("Multi NPC Slot " .. tostring(slot) .. " -> " .. spot.Name)
 	saveNpcSettingsIfAuto()
@@ -4936,39 +4079,16 @@ local _, setNpcSlot3 = makeSearchDropdownRow(
 	function(idx, spot) setMultiNpcSelection(3, idx, spot) end
 )
 
--- Direct NPC travel option. When enabled, NPC trips skip tweening and flight.
-makeToggleRow(
-	farmPage, 11, "⚡", "Instant NPC TP",
-	"Directly moves to the selected NPC stop instead of tweening or flying.",
-	CONFIG.NPC_INSTANT_TP,
-	function(on)
-		CONFIG.NPC_INSTANT_TP = on == true
-		if npcFarmEnabled then
-			local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
-			local pos = spot.Position + CONFIG.SPOT_OFFSET
-			if CONFIG.NPC_INSTANT_TP then
-				if QUEST_API.cancelNpcTravel then pcall(QUEST_API.cancelNpcTravel) end
-				teleportOnceToPosition(pos, true)
-				QUEST_API.npcReady = true
-			elseif multiNpcState.enabled then
-				teleportOnceToPosition(pos)
-				QUEST_API.npcReady = true
-			elseif CONFIG.FLY_TO_NPC and QUEST_API.flyToNpc then
-				QUEST_API.npcReady = false
-				QUEST_API.flyToNpc(false)
-			else
-				teleportOnceToPosition(pos)
-				QUEST_API.npcReady = true
-			end
-		end
-		pushLog("Instant NPC TP: " .. (CONFIG.NPC_INSTANT_TP and "ON" or "OFF"))
-		saveNpcSettingsIfAuto()
-	end
+-- Instant NPC TP has been removed. All NPC travel is locked to TweenService.
+makeActionRow(
+	farmPage, 11, "↗", "NPC Travel Mode [RISKY]",
+	"TweenService only. Instant character TP, flight and noclip are disabled for every NPC trip.",
+	"TWEEN ONLY", nil
 )
 
 -- Adjustable NPC travel pace. Slider is isolated to avoid increasing main-chunk locals.
 do
-	local minSpeed, maxSpeed = 20, 1500
+	local minSpeed, maxSpeed = 20, 120
 	local row = makeInstance("Frame", {
 		LayoutOrder = 12,
 		Size = UDim2.new(1, 0, 0, 76),
@@ -4983,8 +4103,8 @@ do
 		Position = UDim2.fromOffset(52, 7),
 		Size = UDim2.new(1, -132, 0, 18),
 		BackgroundTransparency = 1,
-		Text = "NPC Tween Speed",
-		TextColor3 = C.text,
+		Text = "NPC Tween Speed [RISKY]",
+		TextColor3 = Color3.fromRGB(255, 92, 92),
 		TextSize = 13,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -5076,8 +4196,8 @@ local _, setBringNpc = makeToggleRow(
 	farmPage,
 	6,
 	"🧲",
-	"Auto Bring NPC",
-	"Pulls nearby living NPCs right in front of you without locking your movement.",
+	"Auto Bring NPC [RISKY]",
+	"[RISKY] Tweens nearby NPC models in front of you; this changes other in-game characters and may be detected.",
 	bringNpcActive,
 	function(val)
 		bringNpcActive = val
@@ -5092,7 +4212,7 @@ makeToggleRow(
 	farmPage,
 	7,
 	"🎯",
-	"Bring Only Selected NPC",
+	"Bring Only Selected NPC [RISKY]",
 	"ON: pulls NPCs matching selected spot name • OFF: pulls any living NPC in range.",
 	bringOnlySelected,
 	function(val)
@@ -5106,8 +4226,8 @@ local _, setSpherePunch = makeToggleRow(
 	farmPage,
 	8,
 	"✦",
-	"Sphere Punch",
-	"Automatically fires Skill_SpherePunch whenever you are near a living NPC.",
+	"Sphere Punch [RISKY]",
+	"[RISKY] Automatically fires the Skill_SpherePunch gameplay remote whenever you are near a living NPC.",
 	spherePunchActive,
 	function(val)
 		spherePunchActive = val
@@ -5131,15 +4251,9 @@ makeToggleRow(
 	end
 )
 
-makeToggleRow(farmPage, 10, "🕊", "Fly To NPC Spot",
-	"ON: fly to the NPC spot (waits 5-15s after dying, then flies back). OFF: teleport.",
-	CONFIG.FLY_TO_NPC,
-	function(val)
-		CONFIG.FLY_TO_NPC = val
-		pushLog("Fly To NPC Spot: " .. (val and "ON" or "OFF"))
-		if npcFarmEnabled and QUEST_API.setNpcFarm then QUEST_API.setNpcFarm(true) end
-		saveNpcSettingsIfAuto()
-	end
+makeActionRow(farmPage, 10, "↗", "NPC Travel [RISKY]",
+	"TweenService-only movement. No instant character teleport, flight or noclip.",
+	"TWEEN ONLY", nil
 )
 
 QUEST_API.setNpcFarm = function(on)
@@ -5159,21 +4273,13 @@ QUEST_API.setNpcFarm = function(on)
 		local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
 		local pos = spot.Position + CONFIG.SPOT_OFFSET
 		recordGrindState(pos, spot.Name, nil)
-		if multiNpcState.enabled then
-			teleportOnceToPosition(pos, CONFIG.NPC_INSTANT_TP)
-			QUEST_API.npcReady = true
-			npcTargetStatus.Text = "Target: " .. spot.Name .. " (Scanning)"
-		elseif CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and QUEST_API.flyToNpc then
-			QUEST_API.npcReady = false
-			npcTargetStatus.Text = "Target: " .. spot.Name .. " (Flying...)"
-			QUEST_API.flyToNpc(false)
-		else
-			teleportOnceToPosition(pos, CONFIG.NPC_INSTANT_TP)
-			QUEST_API.npcReady = true
-			npcTargetStatus.Text = "Target: " .. spot.Name .. " (Scanning)"
-		end
+		QUEST_API.npcReady = false
+		local arrived = tweenCharacterToPosition(pos)
+		QUEST_API.npcReady = arrived == true
+		npcTargetStatus.Text = "Target: " .. spot.Name .. (arrived and " (Scanning)" or " (Tween blocked / cancelled)")
 	else
 		QUEST_API.npcReady = false
+		if not statFarmEnabled then cancelCharacterTravel() end
 		cachedTargetModel = nil
 		cachedTargetPart = nil
 		npcTargetStatus.Text = "Target: " .. ((multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()).Name .. " (Idle)"
@@ -5185,7 +4291,7 @@ npcFarmToggleBtn.MouseButton1Click:Connect(function()
 	QUEST_API.setNpcFarm(not npcFarmEnabled)
 end)
 
--- used by Auto Sath Quest to farm the quest's NPC objectives
+-- [RISKY] used by Auto Sath Quest to automate the quest's NPC objectives
 QUEST_API.selectNpc = function(name)
 	-- Quest objectives take priority over the optional multi-stop rotation.
 	multiNpcState.enabled = false
@@ -5203,12 +4309,9 @@ QUEST_API.selectNpc = function(name)
 				if npcFarmEnabled then
 					local pos = spot.Position + CONFIG.SPOT_OFFSET
 					recordGrindState(pos, spot.Name, nil)
-					if CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and QUEST_API.flyToNpc then
-						QUEST_API.npcReady = false
-						QUEST_API.flyToNpc(false)
-					else
-						teleportOnceToPosition(pos, CONFIG.NPC_INSTANT_TP)
-					end
+					QUEST_API.npcReady = false
+					local arrived = tweenCharacterToPosition(pos)
+					QUEST_API.npcReady = arrived == true
 				end
 				npcTargetStatus.Text = "Target: " .. spot.Name .. (npcFarmEnabled and " (Scanning)" or " (Idle)")
 				pushLog("NPC Spot -> " .. spot.Name)
@@ -5240,7 +4343,7 @@ makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(52, 7),
 	Size = UDim2.new(1, -120, 0, 18),
 	BackgroundTransparency = 1,
-	Text = "Stat Farming",
+	Text = "Stat Farming [RISKY]",
 	TextColor3 = C.text,
 	TextSize = 13,
 	Font = Enum.Font.GothamBold,
@@ -5289,24 +4392,19 @@ QUEST_API.statDropdownRow, QUEST_API.setStatDropdown = makeSearchDropdownRow(
 	end
 )
 
-makeToggleRow(statsPage, 6, "🕊", "Fly To Stat Area",
-	"ON: fly directly there with temporary noclip (needs flight unlocked). OFF: teleport.",
-	CONFIG.FLY_TO_STAT,
-	function(val)
-		CONFIG.FLY_TO_STAT = val
-		pushLog("Fly To Stat Area: " .. (val and "ON" or "OFF"))
-		if statFarmEnabled and QUEST_API.setStatFarm then QUEST_API.setStatFarm(true) end
-	end
+makeActionRow(statsPage, 6, "↗", "Stat Travel [RISKY]",
+	"TweenService-only movement to selected training areas. No instant character teleport, flight or noclip fallback.",
+	"TWEEN ONLY", nil
 )
 
--- Fly speed slider (percent of your own flying speed)
+-- Shared stat/NPC Tween speed slider. Maximum is deliberately capped for slower travel.
 do
-	local MIN_PCT, MAX_PCT, STEP = 30, 300, 10
-	local SPAN = MAX_PCT - MIN_PCT
-	local function currentPct()
-		return math.clamp(math.floor(CONFIG.FLY_SPEED_PERCENT * 100 + 0.5), MIN_PCT, MAX_PCT)
+	local MIN_SPEED, MAX_SPEED, STEP = 20, 120, 5
+	local SPAN = MAX_SPEED - MIN_SPEED
+	local function currentSpeed()
+		return math.clamp(math.floor((tonumber(CONFIG.NPC_TWEEN_SPEED) or 65) / STEP + 0.5) * STEP, MIN_SPEED, MAX_SPEED)
 	end
-	CONFIG.FLY_SPEED_PERCENT = currentPct() / 100
+	CONFIG.NPC_TWEEN_SPEED = currentSpeed()
 
 	local card = makeInstance("Frame", {
 		LayoutOrder = 6,
@@ -5322,8 +4420,8 @@ do
 		Position = UDim2.fromOffset(14, 8),
 		Size = UDim2.new(1, -28, 0, 16),
 		BackgroundTransparency = 1,
-		Text = "Fly Speed: " .. currentPct() .. "%",
-		TextColor3 = C.text,
+		Text = "Stat Tween Speed [RISKY]: " .. currentSpeed() .. " studs/sec",
+		TextColor3 = Color3.fromRGB(255, 92, 92),
 		TextSize = 12,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -5333,7 +4431,7 @@ do
 		Position = UDim2.fromOffset(14, 24),
 		Size = UDim2.new(1, -28, 0, 14),
 		BackgroundTransparency = 1,
-		Text = "How fast you fly to the farming areas (100% = your normal flying speed).",
+		Text = "Shared speed for NPC, Stat, respawn-return and Death Training tweens (20-120 studs/sec).",
 		TextColor3 = C.sub,
 		TextSize = 10,
 		Font = Enum.Font.Gotham,
@@ -5348,17 +4446,15 @@ do
 		BorderSizePixel = 0,
 	}, card)
 	round(track, 8)
-
 	local fill = makeInstance("Frame", {
-		Size = UDim2.new((currentPct() - MIN_PCT) / SPAN, 0, 1, 0),
+		Size = UDim2.new((currentSpeed() - MIN_SPEED) / SPAN, 0, 1, 0),
 		BackgroundColor3 = C.accent,
 		BorderSizePixel = 0,
 	}, track)
 	round(fill, 8)
-
 	local knob = makeInstance("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.new((currentPct() - MIN_PCT) / SPAN, 0, 0.5, 0),
+		Position = UDim2.new((currentSpeed() - MIN_SPEED) / SPAN, 0, 0.5, 0),
 		Size = UDim2.fromOffset(16, 16),
 		BackgroundColor3 = C.text,
 		BorderSizePixel = 0,
@@ -5368,12 +4464,13 @@ do
 	local dragging = false
 	local function setFromX(x)
 		local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
-		local pct = math.clamp(math.floor((MIN_PCT + alpha * SPAN) / STEP + 0.5) * STEP, MIN_PCT, MAX_PCT)
-		CONFIG.FLY_SPEED_PERCENT = pct / 100
-		alpha = (pct - MIN_PCT) / SPAN
+		local speed = math.clamp(math.floor((MIN_SPEED + alpha * SPAN) / STEP + 0.5) * STEP, MIN_SPEED, MAX_SPEED)
+		CONFIG.NPC_TWEEN_SPEED = speed
+		alpha = (speed - MIN_SPEED) / SPAN
 		fill.Size = UDim2.new(alpha, 0, 1, 0)
 		knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-		label.Text = "Fly Speed: " .. pct .. "%"
+		label.Text = "Stat Tween Speed [RISKY]: " .. speed .. " studs/sec"
+		label.TextColor3 = Color3.fromRGB(255, 92, 92)
 	end
 	track.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -5388,24 +4485,22 @@ do
 	end)
 	UserInputService.InputEnded:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			if dragging then pushLog("Fly Speed: " .. math.floor(CONFIG.FLY_SPEED_PERCENT * 100 + 0.5) .. "%") end
+			if dragging then
+				pushLog("Tween speed: " .. CONFIG.NPC_TWEEN_SPEED .. " studs/sec")
+				if CONFIG.AUTO_SAVE_ENABLED then saveConfig(false) end
+			end
 			dragging = false
 		end
 	end)
 end
 
 do
-	local _, recordBtn = makeActionRow(statsPage, 6, "⏺", "Record Door Path",
-		"For areas behind a door: stand outside, press Record, walk to the spot, press Stop.",
-		"Record", nil)
-	recordBtn.MouseButton1Click:Connect(function()
-		QUEST_API.toggleFlyPathRecord(function(on)
-			recordBtn.Text = on and "Stop" or "Record"
-		end)
-	end)
+	makeActionRow(statsPage, 6, "⏺", "Door Path Recording",
+		"Recording is disabled in Tween-only mode. Known BT doorway waypoints are still traversed with TweenService.",
+		"TWEEN ONLY", nil)
 end
 
-local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed",
+local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed [RISKY]",
 	"Farms Movement Speed while idle.",
 	CONFIG.AUTO_FARM_MS,
 	function(val)
@@ -5415,7 +4510,7 @@ local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed
 )
 farmToggleSetters.FARM_MS = setFarmMS
 
-local _, setFarmJF = makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force",
+local _, setFarmJF = makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force [RISKY]",
 	"Farms Jump Force while idle.",
 	CONFIG.AUTO_FARM_JF,
 	function(val)
@@ -5873,10 +4968,12 @@ QUEST_API.setStatFarm = function(on)
 	QUEST_API.statReady = false
 	if statFarmEnabled then
 		applySelectedStat(true)
+	elseif not npcFarmEnabled then
+		cancelCharacterTravel()
 	end
 end
 
--- used by Auto Sath Quest: select a stat spot by index (and teleport/equip if farming)
+-- used by Auto Sath Quest: select a stat spot by index (and tween/equip if farming)
 QUEST_API.selectStat = function(idx)
 	local opt = CONFIG.STAT_OPTIONS[idx]
 	if not opt then return end
@@ -5887,7 +4984,7 @@ QUEST_API.selectStat = function(idx)
 	pushLog("Stat Target -> " .. opt.Name)
 end
 
-local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area",
+local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area [RISKY]",
 	"While Auto Farm Stats is ON, moves you to a better area of the same stat once you reach it.",
 	CONFIG.AUTO_BEST_AREA,
 	function(val)
@@ -5912,7 +5009,7 @@ task.spawn(function()
 		task.wait(5)
 		local char = player.Character
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
-		local travelling = CONFIG.FLY_TO_STAT and not QUEST_API.statReady
+		local travelling = activeCharacterTravel ~= nil and not activeCharacterTravel.Done
 		local best = nil
 		if CONFIG.AUTO_BEST_AREA and statFarmEnabled and not DT.enabled and not travelling and hum and hum.Health > 0 then
 			local current = getSelectedStatOption()
@@ -5979,7 +5076,7 @@ do
 		if c.Key == CONFIG.GRIND_WEIGHT then initial = i end
 	end
 
-	makeSearchDropdownRow(holder, 1, "🏋", "Grind With",
+	makeSearchDropdownRow(holder, 1, "🏋", "Grind With [RISKY]",
 		"Pick which weight to use. Pick the stat in Stat & Area above.",
 		function() return choices end,
 		initial,
@@ -5999,7 +5096,7 @@ do
 		for n = 1, w.Max do
 			opts[n] = { Name = w.Label .. " " .. n, N = n }
 		end
-		makeSearchDropdownRow(holder, order + 1, w.Symbol, w.Label .. " Number",
+		makeSearchDropdownRow(holder, order + 1, w.Symbol, w.Label .. " Number [RISKY]",
 			"Choose which " .. w.Label .. " (1-" .. w.Max .. ") to use.",
 			function() return opts end,
 			math.clamp(CONFIG[w.Num], 1, w.Max),
@@ -6013,7 +5110,7 @@ do
 		)
 	end
 
-	local _, setWeightGrind = makeToggleRow(holder, 5, "▲", "Grind With Weight",
+	local _, setWeightGrind = makeToggleRow(holder, 5, "▲", "Grind With Weight [RISKY]",
 		"Keeps the weight picked in Grind With active, with or without Auto Farm Stats.",
 		CONFIG.WEIGHT_GRIND,
 		function(val)
@@ -6031,8 +5128,8 @@ do
 			local w = CONFIG.WEIGHT_GRIND and weights[key]
 			local char = player.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
-			-- don't pull a weight tool out while the stat farm is still flying to the area
-			local travelling = statFarmEnabled and CONFIG.FLY_TO_STAT and not QUEST_API.statReady
+			-- do not pull a weight tool out while the stat farm is tweening to the area
+			local travelling = statFarmEnabled and activeCharacterTravel ~= nil and not activeCharacterTravel.Done
 
 			if w and hum and hum.Health > 0 and not (w.Tool and travelling) then
 				local tool, held = nil, true
@@ -6052,7 +5149,7 @@ do
 					local stillWanted = CONFIG.WEIGHT_GRIND and CONFIG.GRIND_WEIGHT == key
 					if remote and stillWanted and (not w.Tool or tool.Parent == char) then
 						local n = CONFIG[w.Num]
-						remote:FireServer({ w.Request, n })
+						remote:FireServer({ w.Request, n }) -- [RISKY] game weight/equipment remote
 						startedFor = char
 						pushLog(w.Label .. " " .. n .. " started")
 					end
@@ -6130,9 +5227,14 @@ do
 		DT.index = idx
 		DT.phase = phase
 		DT.spotStart = os.clock()
-		teleportOnceToPosition(sp.Position)
-		recordGrindState(sp.Position, sp.Name, nil)
-		pushLog(string.format("Death Training -> %s (%s)", label(sp), phase == "risk" and "death area" or "safe area"))
+		local arrived = tweenCharacterToPosition(sp.Position)
+		if arrived then
+			recordGrindState(sp.Position, sp.Name, nil)
+			pushLog(string.format("Death Training -> %s (%s)", label(sp), phase == "risk" and "death area" or "safe area"))
+		else
+			DT.status = "Tween blocked / cancelled"
+			pushLog("Death Training: Tween to " .. label(sp) .. " was blocked or cancelled")
+		end
 	end
 
 	local function startWait()
@@ -6189,7 +5291,7 @@ do
 			return
 		end
 
-		-- let a fresh character settle before teleporting
+		-- let a fresh character settle before tweening
 		if char ~= DT.lastChar then
 			DT.lastChar = char
 			DT.settleUntil = now + 1.0
@@ -6226,7 +5328,7 @@ do
 		-- put the player back if the game moved them off the spot
 		if (now - DT.spotStart) > 1.5 and (hrp.Position - spot.Position).Magnitude > 150 and (now - (DT.lastFix or 0)) > 1 then
 			DT.lastFix = now
-			teleportOnceToPosition(spot.Position)
+			tweenCharacterToPosition(spot.Position)
 		end
 
 		DT.status = string.format("DEATH AREA %s  •  power %s  •  training", label(spot), formatShortNumber(power))
@@ -6252,7 +5354,7 @@ do
 		Position = UDim2.fromOffset(52, 7),
 		Size = UDim2.new(1, -120, 0, 18),
 		BackgroundTransparency = 1,
-		Text = "Death Train BT",
+		Text = "Death Train BT [RISKY]",
 		TextColor3 = C.text,
 		TextSize = 13,
 		Font = Enum.Font.GothamBold,
@@ -6350,12 +5452,12 @@ do
 	local page = pages["Stat Farming"]
 	local GROUPS = {
 		{ Title = "Weights",        Order = 10, Orders = { [1] = true } },
-		{ Title = "Movement & Fly", Order = 20, Orders = { [4] = true, [5] = true, [6] = true } },
+		{ Title = "Movement & Tween", Order = 20, Orders = { [4] = true, [5] = true, [6] = true } },
 		{ Title = "Death Training", Order = 30, Orders = { [3] = true } },
 		{ Title = "Estimators",     Order = 40, Orders = { [7] = true, [8] = true, [9] = true } },
 	}
 	-- these rows stay on top, outside the sections
-	local KEEP = { ["Fly To Stat Area"] = 1, ["Auto Best Area"] = 2 }
+	local KEEP = { ["Stat Travel [RISKY]"] = 1, ["Auto Best Area [RISKY]"] = 2 }
 
 	local function hasText(row, txt)
 		for _, d in ipairs(row:GetDescendants()) do
@@ -7842,7 +6944,7 @@ do
 		local ok, err = pcall(function()
 			local rs = game:GetService("ReplicatedStorage")
 			local remote = rs:FindFirstChild("RemoteEvent") or rs:WaitForChild("RemoteEvent", 3)
-			remote:FireServer({ "Craft_Request", info })
+			remote:FireServer({ "Craft_Request", info }) -- [RISKY] game pack-opening remote
 		end)
 		if not ok then
 			pushLog(string.format("Shop: Open Pack %d x%d failed: %s", packNo, amount, tostring(err)))
@@ -8031,8 +7133,8 @@ do
 				Position = UDim2.fromOffset(0, 4),
 				Size = UDim2.new(1, 0, 0, 16),
 				BackgroundTransparency = 1,
-				Text = "Open x" .. amount,
-				TextColor3 = OPEN_GREEN,
+				Text = "Open x" .. amount .. " [RISKY]",
+				TextColor3 = Color3.fromRGB(255, 92, 92), -- [RISKY] manual Craft_Request action
 				TextSize = 11,
 				Font = Enum.Font.GothamBlack,
 			}, btn)
@@ -8064,15 +7166,15 @@ do
 		amountItems[i] = { Name = "Open x" .. amount }
 	end
 
-	makeSearchDropdownRow(shopPage, -3, "📦", "Auto Open Pack", "Which pack Auto Open keeps opening.",
+	makeSearchDropdownRow(shopPage, -3, "📦", "Auto Open Pack [RISKY]", "Which pack Auto Open keeps opening.",
 		function() return packItems end, 1,
 		function(idx) auto.pack = idx end)
-	makeSearchDropdownRow(shopPage, -2, "🔢", "Auto Open Amount", "How many per open: x1, x3 or x9.",
+	makeSearchDropdownRow(shopPage, -2, "🔢", "Auto Open Amount [RISKY]", "How many per open: x1, x3 or x9.",
 		function() return amountItems end, 1,
 		function(idx) auto.ai = idx end)
 
 	local _, setAutoOpen
-	_, setAutoOpen = makeToggleRow(shopPage, -1, "🔁", "Auto Open",
+	_, setAutoOpen = makeToggleRow(shopPage, -1, "🔁", "Auto Open [RISKY]",
 		"Opens the selected pack over and over (every 1.5s) until you turn it off or run out of shards.",
 		false,
 		function(val)
@@ -8239,8 +7341,8 @@ local WIKI_SECTIONS = {
 	}},
 	{ Key = "RYU Hub", Icon = "🐉", Title = "RYU Hub Reference", Description = "How the hub's tools relate to the game guide.", Url = WIKI_BASE, Items = {
 		{ "Location", "Use the Location page for configured stat and NPC farming spots." },
-		{ "Auto Farm Stats", "Contains the hub's stat and token estimators and supported training controls." },
-		{ "Auto Farm NPC", "Contains the hub's configured NPC targets and farming options." },
+		{ "Auto Farm Stats [RISKY]", "Contains the hub's stat and token estimators and supported training controls." },
+		{ "Auto Farm NPC [RISKY]", "Contains the hub's configured NPC targets and farming options." },
 		{ "Stop All", "Stops the hub's supported farming automation. Use it before changing farming setups." },
 		{ "Logs", "Review recent hub actions and diagnostics when troubleshooting." },
 	}},
@@ -9006,8 +8108,8 @@ makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(14, 9),
 	Size = UDim2.new(1, -28, 0, 17),
 	BackgroundTransparency = 1,
-	Text = "Auto Server Hop • Nearby Players",
-	TextColor3 = C.text,
+	Text = "Auto Server Hop • Nearby Players [RISKY]",
+	TextColor3 = Color3.fromRGB(255, 92, 92),
 	TextSize = 12,
 	Font = Enum.Font.GothamBold,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -9021,7 +8123,7 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(14, 31),
 	Size = UDim2.new(1, -28, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | BRIGHT CYAN 3D rings",
+	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | CYAN 3D radius",
 	TextColor3 = Color3.fromRGB(0, 255, 255),
 	TextSize = 10,
 	Font = Enum.Font.Gotham,
@@ -9029,19 +8131,24 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 }, hopCard)
 
 -- The nearby-player check uses Vector3.Magnitude, so the exact boundary is a sphere.
--- Draw it with actual local Neon parts (three perpendicular great-circle rings).
--- This avoids relying on WireframeHandleAdornment rendering, which was not visible
--- for this client setup. The rings are welded to HumanoidRootPart and follow it.
+-- LOW-PERFORMANCE PREVIEW:
+-- One WireframeHandleAdornment replaces 192 individual Neon Parts.
+-- Its lines are built only when the radius changes. Position is updated at 10 Hz,
+-- and the adornment is anchored to Terrain so camera/character rotation cannot rotate it.
 -- Color: bright CYAN (RGB 0, 255, 255).
 if genv.RYU_HUB_HOP_RADIUS_PREVIEW then
 	pcall(function() genv.RYU_HUB_HOP_RADIUS_PREVIEW:Destroy() end)
+	genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
 end
 
 local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255)
-local HOP_RING_SEGMENTS = 64
-local hopPreviewFolder = nil
-local hopPreviewRoot = nil
-local hopPreviewSegments = {}
+local HOP_RING_POINTS = 32 -- 3 x 32 = 96 line segments total; one adornment, not 192 Parts
+local HOP_PREVIEW_UPDATE_INTERVAL = 0.05
+local HOP_PREVIEW_MOVE_THRESHOLD = 0.20
+local hopPreviewAdornment = nil
+local hopPreviewRadius = nil
+local hopPreviewPosition = nil
+local hopPreviewAccumulator = 0
 
 local function hopRingPoint(plane, angle, radius)
 	local c, sn = math.cos(angle) * radius, math.sin(angle) * radius
@@ -9054,41 +8161,29 @@ local function hopRingPoint(plane, angle, radius)
 	end
 end
 
-local function hopSegmentFrame(a, b)
-	local delta = b - a
-	local length = math.max(delta.Magnitude, 0.01)
-	local midpoint = (a + b) * 0.5
-	local direction = delta.Unit
-	local look
-	if math.abs(direction:Dot(Vector3.new(0, 1, 0))) > 0.98 then
-		look = CFrame.lookAt(midpoint, midpoint + direction, Vector3.new(1, 0, 0))
-	else
-		look = CFrame.lookAt(midpoint, midpoint + direction)
-	end
-	-- Block parts are long on local X; rotate local X onto the segment direction.
-	return look * CFrame.Angles(0, math.pi * 0.5, 0), length
-end
+local function redrawHopRadiusAdornment(radius)
+	if not hopPreviewAdornment or not hopPreviewAdornment.Parent then return end
+	hopPreviewAdornment:Clear()
 
-local function updateHopPreviewSegments(root, radius)
-	local thickness = math.clamp(0.35 + radius * 0.001, 0.45, 5)
-	for _, entry in ipairs(hopPreviewSegments) do
-		local a = hopRingPoint(entry.Plane, entry.Index / HOP_RING_SEGMENTS * math.pi * 2, radius)
-		local b = hopRingPoint(entry.Plane, (entry.Index + 1) / HOP_RING_SEGMENTS * math.pi * 2, radius)
-		local localFrame, length = hopSegmentFrame(a, b)
-		entry.Part.Size = Vector3.new(length + thickness * 0.4, thickness, thickness)
-		-- Update the weld offset so radius changes do not detach the segment.
-		entry.Weld.C0 = localFrame
-		entry.Part.CFrame = root.CFrame * localFrame
+	for plane = 1, 3 do
+		local points = table.create(HOP_RING_POINTS)
+		for index = 0, HOP_RING_POINTS - 1 do
+			local angle = (index / HOP_RING_POINTS) * math.pi * 2
+			points[index + 1] = hopRingPoint(plane, angle, radius)
+		end
+		hopPreviewAdornment:AddPath(points, true)
 	end
+
+	hopPreviewRadius = radius
 end
 
 local function destroyHopPreview()
-	if hopPreviewFolder then
-		pcall(function() hopPreviewFolder:Destroy() end)
+	if hopPreviewAdornment then
+		pcall(function() hopPreviewAdornment:Destroy() end)
 	end
-	hopPreviewFolder = nil
-	hopPreviewRoot = nil
-	table.clear(hopPreviewSegments)
+	hopPreviewAdornment = nil
+	hopPreviewPosition = nil
+	hopPreviewRadius = nil
 	if genv.RYU_HUB_HOP_RADIUS_PREVIEW then
 		genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
 	end
@@ -9096,94 +8191,92 @@ end
 
 local function buildHopPreview(root)
 	destroyHopPreview()
-	local folder = Instance.new("Folder")
-	folder.Name = "RYUHubNearbyPlayerRadiusPreview"
-	folder.Parent = workspace
-	hopPreviewFolder = folder
-	hopPreviewRoot = root
-	genv.RYU_HUB_HOP_RADIUS_PREVIEW = folder
+	local adornment = Instance.new("WireframeHandleAdornment")
+	adornment.Name = "RYUHubNearbyPlayerRadiusPreview"
+	adornment.Adornee = workspace.Terrain
+	adornment.CFrame = CFrame.new(root.Position)
+	adornment.Color3 = HOP_PREVIEW_COLOR
+	adornment.Transparency = 0
+	adornment.Thickness = 2
+	adornment.AlwaysOnTop = true
+	adornment.ZIndex = 10
+	adornment.Parent = workspace
 
-	for plane = 1, 3 do
-		for index = 0, HOP_RING_SEGMENTS - 1 do
-			local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
-			local a = hopRingPoint(plane, index / HOP_RING_SEGMENTS * math.pi * 2, radius)
-			local b = hopRingPoint(plane, (index + 1) / HOP_RING_SEGMENTS * math.pi * 2, radius)
-			local localFrame, length = hopSegmentFrame(a, b)
-			local thickness = math.clamp(0.35 + radius * 0.001, 0.45, 5)
-
-			local part = Instance.new("Part")
-			part.Name = "RadiusRingSegment"
-			part.Anchored = true -- position and weld first, then release it
-			part.CanCollide = false
-			part.CanTouch = false
-			part.CanQuery = false
-			part.Massless = true
-			part.CastShadow = false
-			part.Locked = true
-			part.Material = Enum.Material.Neon
-			part.Color = HOP_PREVIEW_COLOR
-			part.Transparency = 0
-			part.Size = Vector3.new(length + thickness * 0.4, thickness, thickness)
-			part.CFrame = root.CFrame * localFrame
-			part.Parent = folder
-
-			local weld = Instance.new("Weld")
-			weld.Name = "RadiusFollowWeld"
-			weld.Part0 = root
-			weld.Part1 = part
-			weld.C0 = localFrame
-			weld.C1 = CFrame.new()
-			weld.Parent = part
-			part.Anchored = false
-
-			table.insert(hopPreviewSegments, {
-				Part = part,
-				Weld = weld,
-				Plane = plane,
-				Index = index,
-			})
-		end
-	end
-
-	updateHopPreviewSegments(root, math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX))
+	hopPreviewAdornment = adornment
+	genv.RYU_HUB_HOP_RADIUS_PREVIEW = adornment
+	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
+	redrawHopRadiusAdornment(radius)
+	hopPreviewPosition = root.Position
+	adornment.Visible = true
 end
 
-local function updateHopRadiusPreview()
+local function updateHopRadiusPreview(force)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	if not root then
-		destroyHopPreview()
+		if hopPreviewAdornment then hopPreviewAdornment.Visible = false end
 		return
 	end
 
-	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
-	if root ~= hopPreviewRoot or not hopPreviewFolder or not hopPreviewFolder.Parent then
+	if not hopPreviewAdornment or not hopPreviewAdornment.Parent then
 		local ok, err = pcall(buildHopPreview, root)
 		if not ok then
 			pushLog("Nearby radius preview error: " .. tostring(err))
 			destroyHopPreview()
 		end
-	else
-		local ok, err = pcall(updateHopPreviewSegments, root, radius)
+		return
+	end
+
+	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
+	if radius ~= hopPreviewRadius then
+		local ok, err = pcall(redrawHopRadiusAdornment, radius)
 		if not ok then
-			pushLog("Nearby radius update error: " .. tostring(err))
-			destroyHopPreview()
+			pushLog("Nearby radius redraw error: " .. tostring(err))
 		end
 	end
+
+	local position = root.Position
+	if force or not hopPreviewPosition or (position - hopPreviewPosition).Magnitude >= HOP_PREVIEW_MOVE_THRESHOLD then
+		-- Terrain is the fixed world-space Adornee: only translate, never use camera or root rotation.
+		hopPreviewAdornment.CFrame = CFrame.new(position)
+		hopPreviewPosition = position
+	end
+	hopPreviewAdornment.Visible = true
 end
 
 player.CharacterAdded:Connect(function(char)
 	task.spawn(function()
 		local root = char:WaitForChild("HumanoidRootPart", 10)
-		if root then updateHopRadiusPreview() end
+		if root then updateHopRadiusPreview(true) end
 	end)
 end)
-player.CharacterRemoving:Connect(function(char)
-	if hopPreviewRoot and hopPreviewRoot:IsDescendantOf(char) then
-		destroyHopPreview()
+player.CharacterRemoving:Connect(function()
+	if hopPreviewAdornment then
+		hopPreviewAdornment.Visible = false
 	end
+	hopPreviewPosition = nil
 end)
-updateHopRadiusPreview()
+
+-- At most 20 updates/second, and only the single adornment CFrame is moved.
+-- Camera movement alone does not trigger a redraw or reposition.
+if hopPreviewFollowConnection then
+	pcall(function() hopPreviewFollowConnection:Disconnect() end)
+end
+hopPreviewFollowConnection = RunService.Heartbeat:Connect(function(dt)
+	if not isCurrent() then
+		if hopPreviewFollowConnection then
+			hopPreviewFollowConnection:Disconnect()
+			hopPreviewFollowConnection = nil
+		end
+		return
+	end
+	hopPreviewAccumulator = hopPreviewAccumulator + dt
+	if hopPreviewAccumulator < HOP_PREVIEW_UPDATE_INTERVAL then return end
+	hopPreviewAccumulator = 0
+	updateHopRadiusPreview(false)
+end)
+
+updateHopRadiusPreview(true)
 
 local hopTrack = makeInstance("Frame", {
 	Position = UDim2.fromOffset(14, 53),
@@ -9218,7 +8311,7 @@ local function setHopRadiusFromX(x)
 	alpha = (snapped - HOP_MIN) / HOP_SPAN
 	hopFill.Size = UDim2.new(alpha, 0, 1, 0)
 	hopKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
-	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | BRIGHT CYAN 3D rings"
+	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | CYAN 3D radius"
 	updateHopRadiusPreview()
 end
 hopTrack.InputBegan:Connect(function(input)
@@ -9257,8 +8350,8 @@ local hopEnabledRow = makeToggleRow(
 	settingsPage,
 	-1,
 	"H",
-	"Auto Hop",
-	"Automatically rejoin a different server when a non-friend is within the selected radius.",
+	"Auto Hop [RISKY]",
+	"[RISKY] Automatically switches Roblox servers when a non-friend is within the selected radius.",
 	CONFIG.AUTO_HOP_ENABLED,
 	function(value)
 		CONFIG.AUTO_HOP_ENABLED = value
@@ -9266,7 +8359,8 @@ local hopEnabledRow = makeToggleRow(
 )
 end -- scope: frees local slots (Lua limit is 200)
 
--- Auto Server Hop: when a (non-friend) player gets within the radius, move to a DIFFERENT public server.
+-- [RISKY] Auto Server Hop: TeleportService is used only to switch Roblox servers;
+-- all movement within the current game world remains TweenService-only.
 do
 	local friendCache = {}
 	local hopping = false
@@ -9422,8 +8516,8 @@ do
 		end
 	end)
 
-	makeToggleRow(settingsPage, 20, "👥", "Auto Server Hop (player count)",
-		"Hops to another server by itself when this one reaches the 'Hop if' number of players.",
+	makeToggleRow(settingsPage, 20, "👥", "Auto Server Hop (player count) [RISKY]",
+		"[RISKY] Switches Roblox servers automatically when this one reaches the selected player count.",
 		CONFIG.AUTO_HOP_COUNT_ENABLED,
 		function(val)
 			CONFIG.AUTO_HOP_COUNT_ENABLED = val
@@ -9450,7 +8544,7 @@ do
 		)
 	end
 
-	makeActionRow(settingsPage, 22, "🚀", "Hop Now",
+	makeActionRow(settingsPage, 22, "🚀", "Hop Now [RISKY]",
 		"Joins another server right now (skips servers you were in during the last hour).",
 		"Hop",
 		function()
@@ -9459,7 +8553,7 @@ do
 		end
 	)
 
-	-- Auto Rejoin when kicked / disconnected.
+	-- [RISKY] Auto Rejoin when kicked / disconnected (server transfer only, not in-world character movement).
 	-- One worker owns retries; all failure signals merely wake/start that worker.
 	do
 		local GuiService = game:GetService("GuiService")
@@ -9527,8 +8621,8 @@ do
 			end
 		end)
 
-		makeToggleRow(settingsPage, 23, "🔁", "Auto Rejoin when kicked",
-			"Retries the current game after disconnects and failed teleport attempts. Retries back off to 30 seconds.",
+		makeToggleRow(settingsPage, 23, "🔁", "Auto Rejoin when kicked [RISKY]",
+			"[RISKY] Rejoins the current Roblox server after disconnects or failed server transfers. Retries back off to 30 seconds.",
 			CONFIG.AUTO_REJOIN,
 			function(val)
 				CONFIG.AUTO_REJOIN = val
@@ -9538,12 +8632,12 @@ do
 		)
 	end
 
-	-- Auto Hide Aura / Auto Invisible / Limitless Teleport (use the game's own remote)
+	-- [RISKY] Auto Hide Aura / Auto Invisible / Mouse Tween (gameplay remotes / character movement)
 	do
 		local function fire(args)
 			local remote = ReplicatedStorage:FindFirstChild("RemoteEvent") or ReplicatedStorage:WaitForChild("RemoteEvent", 3)
 			if remote and remote:IsA("RemoteEvent") then
-				remote:FireServer(args)
+				remote:FireServer(args) -- [RISKY] aura / invisibility gameplay remote
 				return true
 			end
 			return false
@@ -9576,7 +8670,7 @@ do
 				end
 			end)
 		end
-		makeToggleRow(settingsPage, 24, "🌫", "Auto Hide Aura",
+		makeToggleRow(settingsPage, 24, "🌫", "Auto Hide Aura [RISKY]",
 			"Starts ON. Re-checks every 2 seconds and conceals your aura when it appears.",
 			true,
 			function(val) setAuraEnabled(val, true) end
@@ -9641,7 +8735,7 @@ do
 				end
 			end)
 		end
-		makeToggleRow(settingsPage, 25, "👻", "Auto Invisible",
+		makeToggleRow(settingsPage, 25, "👻", "Auto Invisible [RISKY]",
 			"Starts ON. Reapplies the Invisible skill whenever the server reports you are visible.",
 			true,
 			function(val) setInvisibleEnabled(val, true) end
@@ -9649,31 +8743,28 @@ do
 		setInvisibleEnabled(true, false)
 
 		local tpConn
-		makeToggleRow(settingsPage, 26, "⚡", "Limitless Teleport",
-			"Press V to teleport to where your mouse points. The game's own Teleport skill moves to 9 while this is on.",
+		makeToggleRow(settingsPage, 26, "⚡", "Mouse Tween [RISKY]",
+			"Press V to TweenService-tween toward your mouse hit position. No game teleport hotkey is registered.",
 			false,
 			function(val)
 				if tpConn then tpConn:Disconnect() tpConn = nil end
 				if val then
-					pcall(fire, { "Register_Hotkey_Request", Enum.KeyCode.Nine, "Teleport" })
 					local mouse = player:GetMouse()
 					tpConn = UserInputService.InputBegan:Connect(function(input, gpe)
 						if gpe or not isCurrent() or UserInputService:GetFocusedTextBox() then return end
-						if input.KeyCode == Enum.KeyCode.V then
-							local char = player.Character
-							local hrp = char and char:FindFirstChild("HumanoidRootPart")
-							if hrp and mouse.Target then
-								hrp.AssemblyLinearVelocity = Vector3.zero
-								hrp.CFrame = CFrame.new(mouse.Hit.Position + Vector3.new(0, 5, 0))
-							end
+						if input.KeyCode == Enum.KeyCode.V and mouse.Hit then
+							local destination = mouse.Hit.Position + Vector3.new(0, 5, 0)
+							task.spawn(function()
+								local moved = tweenCharacterToPosition(destination)
+								if not moved then pushLog("Mouse tween was blocked or cancelled") end
+							end)
 						end
 					end)
-				else
-					pcall(fire, { "Register_Hotkey_Request", Enum.KeyCode.V, "Teleport" })
 				end
-				pushLog("Limitless Teleport: " .. (val and "ON (press V)" or "OFF"))
+				pushLog("Mouse Tween: " .. (val and "ON (press V)" or "OFF"))
 			end
 		)
+
 	end
 end
 
@@ -9695,7 +8786,7 @@ makeToggleRow(
 	settingsPage,
 	2,
 	"AFK",
-	"Anti AFK",
+	"Anti AFK [RISKY]",
 	"Prevents idle disconnects after 20 minutes.",
 	CONFIG.ANTI_AFK_ENABLED,
 	function(val)
@@ -9708,8 +8799,8 @@ local _, setSettingsAutoExec = makeToggleRow(
 	settingsPage,
 	3,
 	"⚡",
-	"Auto Execute",
-	"Queues auto-execution support across teleports when supported by your executor.",
+	"Auto Execute [RISKY]",
+	"Queues auto-execution after server transfers when supported by your executor.",
 	CONFIG.AUTO_EXECUTE_ENABLED,
 	function(val)
 		setAutoExecuteState(val, false)
@@ -9846,7 +8937,7 @@ local _, _, getSelectedServerPlayer = makeSearchDropdownRow(
 	settingsPage,
 	6,
 	"👤",
-	"Copy Character",
+	"Copy Character [RISKY]",
 	"Select a player in the server and copy their character appearance.",
 	getServerPlayerOptions,
 	1,
@@ -9872,8 +8963,8 @@ local copyNowBtn = makeInstance("TextButton", {
 	Size = UDim2.new(0.5, -14, 0, 30),
 	BackgroundColor3 = C.btnActive,
 	AutoButtonColor = false,
-	Text = "Copy Selected Player",
-	TextColor3 = C.text,
+	Text = "Copy Selected Player [RISKY]",
+	TextColor3 = Color3.fromRGB(255, 92, 92),
 	TextSize = 11,
 	Font = Enum.Font.GothamBold,
 }, copyActionRow)
@@ -9886,8 +8977,8 @@ local restoreCharBtn = makeInstance("TextButton", {
 	Size = UDim2.new(0.5, -14, 0, 30),
 	BackgroundColor3 = C.btnIdle,
 	AutoButtonColor = false,
-	Text = "Reset Character",
-	TextColor3 = C.text,
+	Text = "Reset Character [RISKY]",
+	TextColor3 = Color3.fromRGB(255, 92, 92),
 	TextSize = 11,
 	Font = Enum.Font.GothamBold,
 }, copyActionRow)
@@ -10049,7 +9140,7 @@ makeActionRow(
 	-5,
 	"💾",
 	"Save Config",
-	"Saves all toggles + what you are grinding. On rejoin it re-enables them and teleports you back.",
+	"Saves all toggles + what you are grinding. On rejoin it re-enables them and tweens you back.",
 	"Save",
 	function()
 		CONFIG.AUTO_SAVE_ENABLED = true
@@ -10081,8 +9172,8 @@ makeToggleRow(
 	settingsPage,
 	-3,
 	"RS",
-	"Resume on Rejoin",
-	"After joining: turn farms back on, teleport to your last spot and re-equip your tool.",
+	"Resume on Rejoin [RISKY]",
+	"After joining: turn farms back on, tween to your last spot and re-equip your tool.",
 	CONFIG.AUTO_RESUME_ENABLED,
 	function(val)
 		CONFIG.AUTO_RESUME_ENABLED = val
@@ -10226,6 +9317,8 @@ local function scanNearestLivingNPC(fromPos, preferredName)
 	return first and first.Model or nil, first and first.Root or nil
 end
 
+local npcBringTweenStates = setmetatable({}, { __mode = "k" })
+
 local function bringNearbyNPCs(hrp, preferredName)
 	if not (npcFarmEnabled and bringNpcActive and hrp and hrp.Parent) then return 0 end
 
@@ -10255,11 +9348,23 @@ local function bringNearbyNPCs(hrp, preferredName)
 			local destCFrame = CFrame.lookAt(destPos, Vector3.new(hrp.Position.X, destPos.Y, hrp.Position.Z))
 
 			pcall(function()
-				if entry.Root and entry.Root.Parent then
-					entry.Root.AssemblyLinearVelocity = Vector3.zero
-					entry.Root.AssemblyAngularVelocity = Vector3.zero
+				local root = entry.Root
+				if root and root.Parent then
+					local previous = npcBringTweenStates[model]
+					local needsTween = not previous
+					if previous then
+						local playing = previous.Tween and previous.Tween.PlaybackState == Enum.PlaybackState.Playing
+						needsTween = not playing or (previous.Target - destPos).Magnitude > 4
+					end
+					if needsTween then
+						if previous and previous.Tween then pcall(function() previous.Tween:Cancel() end) end
+						local speed = math.clamp(tonumber(CONFIG.NPC_TWEEN_SPEED) or 65, 20, 120)
+						local duration = math.max(0.18, (root.Position - destPos).Magnitude / speed)
+						local moveTween = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), { CFrame = destCFrame })
+						npcBringTweenStates[model] = { Tween = moveTween, Target = destPos }
+						moveTween:Play()
+					end
 				end
-				model:PivotTo(destCFrame)
 			end)
 			broughtCount += 1
 		end
@@ -10378,7 +9483,7 @@ local function fireSpherePunch(targetPos)
 	local aimVec = CONFIG.USE_FIXED_SPHERE_POS and CONFIG.FIXED_SPHERE_POS or targetPos
 	CONFIG.SPHERE_FX_LAST = os.clock()
 	pcall(function()
-		remote:FireServer({ "Skill_SpherePunch", aimVec })
+		remote:FireServer({ "Skill_SpherePunch", aimVec }) -- [RISKY] gameplay skill remote
 	end)
 end
 
@@ -10462,8 +9567,8 @@ hbConn = RunService.Heartbeat:Connect(function(dt)
 		end
 	end
 
-	-- the training tool is only (re-)equipped once the trip has landed, never while flying / selecting an area
-	if statFarmEnabled and (not CONFIG.FLY_TO_STAT or QUEST_API.statReady) and not QUEST_API.hoverLock then
+	-- the training tool is only (re-)equipped once the TweenService trip has completed
+	if statFarmEnabled and QUEST_API.statReady and not QUEST_API.hoverLock then
 		toolAccum += dt
 		if toolAccum >= 0.65 then
 			toolAccum = 0
@@ -10473,7 +9578,7 @@ hbConn = RunService.Heartbeat:Connect(function(dt)
 	end
 
 	if not npcFarmEnabled then return end
-	if CONFIG.FLY_TO_NPC and not CONFIG.NPC_INSTANT_TP and not QUEST_API.npcReady then return end -- still flying / waiting after a death
+	if QUEST_API.npcReady ~= true then return end -- do not farm until the target-area tween has completed
 
 	local char = player.Character
 	local hum = char and char:FindFirstChildOfClass("Humanoid")
@@ -10492,25 +9597,34 @@ hbConn = RunService.Heartbeat:Connect(function(dt)
 	end
 
 	local targetModel, targetPart = getLivingTargetNPC(hrp.Position, spot.Name)
-	-- Track one NPC at a time. A new target only triggers a TP after the previous tracked NPC is confirmed dead.
-	local trackedModel = CONFIG._NPC_INSTANT_TRACKED_MODEL
-	local trackedHum = CONFIG._NPC_INSTANT_TRACKED_HUM
+	-- Track one NPC at a time. A new target triggers a TweenService trip only after the previous tracked NPC is confirmed dead.
+	local trackedModel = CONFIG._NPC_TRACKED_MODEL
+	local trackedHum = CONFIG._NPC_TRACKED_HUM
 	local trackedDead = trackedModel ~= nil and (not trackedModel.Parent or not trackedHum or trackedHum.Health <= 0)
-	if trackedDead then CONFIG._NPC_INSTANT_DEATH_PENDING = true end
+	if trackedDead then CONFIG._NPC_DEATH_PENDING = true end
 
 	if targetModel and targetPart then
 		multiNpcState.noTargetAt = nil
 		if not trackedModel then
-			CONFIG._NPC_INSTANT_TRACKED_MODEL = targetModel
-			CONFIG._NPC_INSTANT_TRACKED_HUM = targetModel:FindFirstChildOfClass("Humanoid")
-		elseif CONFIG.NPC_INSTANT_TP and not multiNpcState.enabled and CONFIG._NPC_INSTANT_DEATH_PENDING and targetModel ~= trackedModel then
-			-- The previous NPC died and this is its replacement: teleport once, then track the replacement.
+			CONFIG._NPC_TRACKED_MODEL = targetModel
+			CONFIG._NPC_TRACKED_HUM = targetModel:FindFirstChildOfClass("Humanoid")
+		elseif not multiNpcState.enabled and CONFIG._NPC_DEATH_PENDING and targetModel ~= trackedModel then
+			-- After the previous NPC is confirmed dead, tween toward the replacement target.
+			CONFIG._NPC_DEATH_PENDING = nil
 			local standOff = targetPart.Position - (targetPart.CFrame.LookVector * 7) + Vector3.new(0, 2, 0)
-			teleportOnceToPosition(standOff, true)
-			QUEST_API.npcReady = true
-			CONFIG._NPC_INSTANT_TRACKED_MODEL = targetModel
-			CONFIG._NPC_INSTANT_TRACKED_HUM = targetModel:FindFirstChildOfClass("Humanoid")
-			CONFIG._NPC_INSTANT_DEATH_PENDING = nil
+			local targetIndex = selectedNpcIndex
+			QUEST_API.npcReady = false
+			task.spawn(function()
+				local arrived = tweenCharacterToPosition(standOff)
+				if not isCurrent() or not npcFarmEnabled or selectedNpcIndex ~= targetIndex then return end
+				QUEST_API.npcReady = arrived == true
+				if arrived and targetModel.Parent then
+					CONFIG._NPC_TRACKED_MODEL = targetModel
+					CONFIG._NPC_TRACKED_HUM = targetModel:FindFirstChildOfClass("Humanoid")
+				else
+					npcTargetStatus.Text = "Target: " .. targetModel.Name .. " (Tween blocked / cancelled)"
+				end
+			end)
 		end
 		npcTargetStatus.Text = "Target: " .. targetModel.Name .. " (Alive)" .. (bringNpcActive and (" • Bringing (" .. tostring(pulled) .. ")") or "")
 	else
@@ -10532,20 +9646,22 @@ hbConn = RunService.Heartbeat:Connect(function(dt)
 			local nextSpot = getSelectedNpcSpot()
 			cachedTargetModel, cachedTargetPart = nil, nil
 			lastNpcScanTime = 0
-			CONFIG._NPC_INSTANT_TRACKED_MODEL = nil
-			CONFIG._NPC_INSTANT_TRACKED_HUM = nil
-			CONFIG._NPC_INSTANT_DEATH_PENDING = nil
-			npcTargetStatus.Text = "Moving to: " .. nextSpot.Name
+			CONFIG._NPC_TRACKED_MODEL = nil
+			CONFIG._NPC_TRACKED_HUM = nil
+			CONFIG._NPC_DEATH_PENDING = nil
+			npcTargetStatus.Text = "Tweening to: " .. nextSpot.Name
 			task.defer(function()
 				if npcFarmEnabled and multiNpcState.enabled and selectedNpcIndex == nextIdx then
-					teleportOnceToPosition(nextSpot.Position + CONFIG.SPOT_OFFSET, CONFIG.NPC_INSTANT_TP)
-					QUEST_API.npcReady = true
+					QUEST_API.npcReady = false
+					local arrived = tweenCharacterToPosition(nextSpot.Position + CONFIG.SPOT_OFFSET)
+					QUEST_API.npcReady = arrived == true
+					npcTargetStatus.Text = "Target: " .. nextSpot.Name .. (arrived and " (Scanning)" or " (Tween blocked / cancelled)")
 				end
 			end)
 		else
 			CONFIG._NPC_DEATH_ROTATED = nil
 		end
-	elseif not trackedDead and targetModel and targetModel == CONFIG._NPC_INSTANT_TRACKED_MODEL then
+	elseif not trackedDead and targetModel and targetModel == CONFIG._NPC_TRACKED_MODEL then
 		CONFIG._NPC_DEATH_ROTATED = nil
 	end
 end)
@@ -10554,7 +9670,7 @@ task.spawn(function()
 	local lastFire = 0
 	local effectiveDelay = math.max(0.24, CONFIG.SKILL_DELAY)
 	while gui.Parent and isCurrent() do
-		if npcFarmEnabled and (not CONFIG.FLY_TO_NPC or QUEST_API.npcReady) and spherePunchActive and (os.clock() - lastFire) >= effectiveDelay then
+		if npcFarmEnabled and QUEST_API.npcReady == true and spherePunchActive and (os.clock() - lastFire) >= effectiveDelay then
 			local char = player.Character
 			local hum = char and char:FindFirstChildOfClass("Humanoid")
 			local hrp = char and char:FindFirstChild("HumanoidRootPart")
@@ -10684,10 +9800,14 @@ task.spawn(function()
 				local remote = game:GetService("ReplicatedStorage"):FindFirstChild("RemoteEvent")
 				if remote then
 					if msOn then
-						pcall(function() remote:FireServer({ "Add_MS_Request" }) end)
+						pcall(function()
+							remote:FireServer({ "Add_MS_Request" }) -- [RISKY] stat-training remote
+						end)
 					end
 					if jfOn then
-						pcall(function() remote:FireServer({ "Add_JF_Request" }) end)
+						pcall(function()
+							remote:FireServer({ "Add_JF_Request" }) -- [RISKY] stat-training remote
+						end)
 					end
 				end
 			end
@@ -10788,9 +9908,9 @@ task.spawn(function()
 			local rs = game:GetService("ReplicatedStorage")
 			local remote = rs:WaitForChild("RemoteEvent", 5)
 			if remote then
-				remote:FireServer({ "QuestTalkStart" })
+				remote:FireServer({ "QuestTalkStart" }) -- [RISKY] quest claim remote
 				task.wait(0.3)
-				remote:FireServer({ "QuestTalkEnd", "Sath" })
+				remote:FireServer({ "QuestTalkEnd", "Sath" }) -- [RISKY] quest claim remote
 			end
 			task.wait(math.max(1, CONFIG.SATH_QUEST_INTERVAL))
 		else
@@ -11147,10 +10267,10 @@ task.spawn(function()
 		QUEST_API.hoverLock = false
 		if ok and flew then
 			hovering, hoverChecked = true, false
-			pushLog("Sath Quest: on the ground - flying to train Psychic")
+			pushLog("Sath Quest: ground training enabled (flight disabled in Tween-only mode)")
 		else
 			hoverBlockedUntil = os.clock() + 120
-			pushLog("Sath Quest: could not start flying (Fly skill not unlocked?) - training on the ground, trying again in 2 min")
+			pushLog("Sath Quest: flight is disabled in Tween-only mode; training on the ground")
 		end
 	end
 
@@ -11166,7 +10286,7 @@ task.spawn(function()
 		local tool = equipPsyTool()
 		psyTraining = true
 		if hovering and not hoverChecked and tool then
-			-- equipping the tool must not have switched the flight off; if it did, never fly for Psychic again
+			-- Legacy flight verification; the flight controller is disabled in Tween-only mode
 			hoverChecked = true
 			task.wait(0.5)
 			if not QUEST_API.isFlying() then
@@ -11181,7 +10301,7 @@ task.spawn(function()
 		end
 	end
 
-	-- Moves Auto Farm Stats to an area with its own flight (QUEST_API.selectStat -> flyToStat -> runTrip).
+	-- Moves Auto Farm Stats to an area through the shared TweenService helper (QUEST_API.selectStat -> applySelectedStat).
 	-- A trip that is already under way is never redirected or restarted; moving up inside the stat that is
 	-- already being trained must be seen twice in a row (same protection as Auto Best Area).
 	local pendingIdx = nil
@@ -11189,7 +10309,7 @@ task.spawn(function()
 		if stopAllRequested or not CONFIG.AUTO_SATH_QUEST then return end
 		local nxt = idx and CONFIG.STAT_OPTIONS[idx]
 		if not nxt then return end
-		if statFarmEnabled and CONFIG.FLY_TO_STAT and not QUEST_API.statReady then return end
+		if statFarmEnabled and activeCharacterTravel ~= nil and not activeCharacterTravel.Done then return end
 		if idx ~= selectedStatIndex then
 			local cur = CONFIG.STAT_OPTIONS[selectedStatIndex]
 			if statFarmEnabled and cur and cur.Category == nxt.Category and pendingIdx ~= idx then
@@ -11233,7 +10353,7 @@ task.spawn(function()
 				local idx = bestSpot("PSY")
 				moveToStat(idx, function()
 					stopPsyTraining()
-					hovering = false -- the trip carries on with the flight that is already on, and lands at the area
+					hovering = false -- no flight is used; the TweenService trip continues to the selected area
 				end)
 				if idx and idx == selectedStatIndex and statFarmEnabled then
 					psyTraining = false
@@ -11244,7 +10364,7 @@ task.spawn(function()
 			-- Below the requirement (or the stat cannot be read): never go to the 1M area.
 			local spot = trainSpotIndex()
 			if spot then
-				moveToStat(spot) -- same flight as Auto Farm Stats; its landing code equips the tool
+				moveToStat(spot) -- shared TweenService travel; arrival equips the tool
 				if statFarmEnabled and selectedStatIndex == spot and QUEST_API.statReady then
 					trainPsychic(false) -- hotbar tool; Auto Farm Stats keeps it equipped as well
 				end
@@ -11339,9 +10459,13 @@ task.spawn(function()
 		-- Re-claim Sath's quest first, then re-apply the objective's farm selection.
 		local remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
 		if remote and remote:IsA("RemoteEvent") then
-			pcall(function() remote:FireServer({ "QuestTalkStart" }) end)
+			pcall(function()
+			remote:FireServer({ "QuestTalkStart" }) -- [RISKY] quest claim remote
+		end)
 			task.wait(0.25)
-			pcall(function() remote:FireServer({ "QuestTalkEnd", "Sath" }) end)
+			pcall(function()
+			remote:FireServer({ "QuestTalkEnd", "Sath" }) -- [RISKY] quest claim remote
+		end)
 		end
 		local okApply, applyErr = pcall(applyQuest, q)
 		if not okApply then pushLog("Auto Quest recovery error: " .. tostring(applyErr)) end
@@ -11451,6 +10575,7 @@ end)
 -- Stop every active farming mode without restoring Auto Sath Quest's previous farm.
 stopAllFarming = function()
 	stopAllRequested = true
+	cancelCharacterTravel()
 	CONFIG.AUTO_SATH_QUEST = false
 	setFarmToggle("AUTO_SATH_QUEST", false)
 
