@@ -8549,7 +8549,7 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(14, 31),
 	Size = UDim2.new(1, -28, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "CYAN 3D RINGS: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs from your character",
+	Text = "CYAN 3D FOV: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs from your HumanoidRootPart",
 	TextColor3 = Color3.fromRGB(0, 255, 255),
 	TextSize = 10,
 	Font = Enum.Font.Gotham,
@@ -8609,7 +8609,12 @@ local hopPreviewRadius = nil
 local waitingPreviewCharacter = nil
 
 local function getHopPreviewRoot(char)
-	return getNearbyPlayerRoot(char)
+	if not char then return nil end
+	-- The visual sphere's origin must be the actual character root, never a
+	-- head, torso, arbitrary PrimaryPart, screen position, or Workspace origin.
+	local root = char:FindFirstChild("HumanoidRootPart")
+	if root and root:IsA("BasePart") then return root end
+	return nil
 end
 
 local function setHopPreviewVisible(visible)
@@ -8632,11 +8637,12 @@ local function destroyHopPreview()
 	genv.RYU_HUB_HOP_RADIUS_DISTANCE_GUI = nil
 end
 
--- The preview is ONLY three 3D great-circle rings.
--- WireframeHandleAdornment is parented directly to the exact HumanoidRootPart
--- used by findNearbyPlayer(), and also uses that part as its Adornee.
--- AddPath coordinates are relative to the Adornee center, so the rings move
--- with the character's world transform during walking, jumping and tweening.
+-- The preview is ONLY three 3D great-circle rings (a spherical FOV/range boundary).
+-- The adornment lives under PlayerGui as its rendering container, while Adornee
+-- is the exact HumanoidRootPart used as the detector origin. AddPath coordinates
+-- are relative to the center of that Adornee, not to the UI parent. PVAdornment
+-- keeps the drawing centered on the HRP as the character walks, jumps or tweens.
+-- There is no BillboardGui, character label, head orb, filled shell, or physical Part.
 local function drawHopRadiusGeometry(wireframe, radius)
 	wireframe:Clear()
 	local segments = 64
@@ -8664,10 +8670,13 @@ local function buildHopPreview(root)
 
 	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, HOP_MIN, HOP_MAX)
 	local ok, result = pcall(function()
+		local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 10)
+		if not playerGui then error("PlayerGui is unavailable; cannot render the 3D radius adornment") end
+
 		local wire = Instance.new("WireframeHandleAdornment")
 		wire.Name = "RYUHubNearbyPlayerRadiusRings"
-		wire.Adornee = root
-		wire.CFrame = CFrame.new() -- exact center of the root, zero offset
+		wire.Adornee = root -- exact local HumanoidRootPart used as detection origin
+		wire.CFrame = CFrame.new() -- zero offset from the Adornee center
 		wire.SizeRelativeOffset = Vector3.zero
 		wire.Scale = Vector3.one
 		wire.Color3 = HOP_PREVIEW_COLOR
@@ -8678,9 +8687,9 @@ local function buildHopPreview(root)
 		wire.ZIndex = 10
 		wire.Visible = true
 		drawHopRadiusGeometry(wire, radius)
-		-- Parent to the exact root part as well as adorning it. The adornment is
-		-- now in the character hierarchy, so its owner transform follows the root.
-		wire.Parent = root
+		-- PlayerGui is only the rendering container. Adornee + zero local CFrame
+		-- place the entire 3D sphere at the character's HumanoidRootPart center.
+		wire.Parent = playerGui
 		return wire
 	end)
 
@@ -8816,7 +8825,7 @@ local function setHopRadiusFromX(x)
 	alpha = (snapped - HOP_MIN) / HOP_SPAN
 	hopFill.Size = UDim2.new(alpha, 0, 1, 0)
 	hopKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
-	hopRadiusLabel.Text = "CYAN 3D RINGS: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs from your character"
+	hopRadiusLabel.Text = "CYAN 3D FOV: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs from your HumanoidRootPart"
 	updateHopRadiusPreview()
 end
 hopTrack.InputBegan:Connect(function(input)
