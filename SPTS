@@ -88,11 +88,8 @@ local CONFIG = {
 	AUTO_REJOIN           = false,  -- rejoin by itself when kicked / disconnected
 	SATH_QUEST_INTERVAL   = 3, -- seconds between each Sath quest claim
 	AUTO_EXECUTE_ENABLED  = false,
-	-- Auto Execute reloads this no-key script from the executor workspace only.
-	-- Save this exact no-key file as RYU_Hub_No_Key.lua in the executor workspace folder.
-	AUTO_EXECUTE_FILE     = "RYU_Hub_No_Key.lua",
-	-- No alternate filenames: prevents accidentally loading an older/key-gated copy.
-	AUTO_EXECUTE_FILE_ALT = {},
+	-- Auto Execute reloads this same keyless source from GitHub after server teleports.
+	AUTO_EXECUTE_URL      = "https://raw.githubusercontent.com/hazeyxz/MAIN-SCRIPT/refs/heads/main/SPTS",
 
 	-- Save Config
 	CONFIG_FILE_BASE      = "RYU_Hub_Config", -- file becomes RYU_Hub_Config_<UserId>.json
@@ -1280,52 +1277,69 @@ local function pushLog(msg)
 	refreshLogsUI()
 end
 
---// Auto Execute Queue Helper
+--// Auto Execute Queue Helper (reloads the same GitHub raw URL after teleport)
 local tryQueueAutoExecute
 do
-local function fileNames()
-	local list, seen = {}, {}
-	local function add(n)
-		if type(n) == "string" and n ~= "" and not seen[n] then seen[n] = true; table.insert(list, n) end
-	end
-	add(CONFIG.AUTO_EXECUTE_FILE)
-	for _, n in ipairs(CONFIG.AUTO_EXECUTE_FILE_ALT or {}) do add(n) end
-	return list
-end
-
-local function findSourceFile()
-	if type(isfile) ~= "function" or type(readfile) ~= "function" then return nil end
-	for _, n in ipairs(fileNames()) do
-		local okF, exists = pcall(isfile, n)
-		if okF and exists == true then return n end
-	end
-	return nil
-end
-
-local function buildAutoExecPayload(fileName)
+local function buildAutoExecPayload(url)
 	return string.format([==[
 repeat task.wait() until game:IsLoaded()
 task.wait(2)
--- run only once per server, even if the queue was filled more than once
+
+-- Prevent duplicate runs in the same server while allowing the next server to execute.
 local g = (type(getgenv) == "function" and getgenv()) or _G
-if g.RYU_AUTOEXEC_RAN then return end
-g.RYU_AUTOEXEC_RAN = true
-local file = %q
-local src = nil
-if file ~= "" and type(isfile) == "function" and type(readfile) == "function" then
-	local okFile, exists = pcall(isfile, file)
-	if okFile and exists then
-		local okRead, res = pcall(readfile, file)
-		if okRead and type(res) == "string" and #res > 0 then src = res end
+local job = tostring(game.JobId or "")
+if job ~= "" and g.RYU_AUTOEXEC_LAST_JOB == job then return end
+if job ~= "" then g.RYU_AUTOEXEC_LAST_JOB = job end
+
+local url = %q
+local source = nil
+local okHttp, result = pcall(function() return game:HttpGet(url) end)
+if okHttp and type(result) == "string" and #result > 0 then
+	source = result
+else
+	local req = (type(request) == "function" and request)
+		or (type(http_request) == "function" and http_request)
+		or (type(syn) == "table" and syn.request)
+	if type(req) == "function" then
+		local okReq, response = pcall(req, {
+			Url = url,
+			Method = "GET",
+			Headers = { ["Accept"] = "text/plain" },
+		})
+		if okReq and type(response) == "table" then
+			local status = tonumber(response.StatusCode or response.Status or response.status_code) or 0
+			local body = response.Body or response.body
+			if status >= 200 and status < 300 and type(body) == "string" and #body > 0 then
+				source = body
+			end
+		end
 	end
 end
-if src then
-	local fn, err = loadstring(src)
-	if fn then task.spawn(fn) else warn("[RYU] Auto Execute compile error: " .. tostring(err)) end
-else
-	warn("[RYU] Auto Execute: no local no-key script found. Save this file as " .. file .. " in the executor workspace.")
+
+if not source then
+	warn("[RYU] Auto Execute: could not download the GitHub source.")
+	if job ~= "" and g.RYU_AUTOEXEC_LAST_JOB == job then g.RYU_AUTOEXEC_LAST_JOB = nil end
+	return
 end
-]==], fileName or "")
+
+if type(loadstring) ~= "function" then
+	warn("[RYU] Auto Execute: loadstring is unavailable in this executor.")
+	if job ~= "" and g.RYU_AUTOEXEC_LAST_JOB == job then g.RYU_AUTOEXEC_LAST_JOB = nil end
+	return
+end
+
+local fn, compileError = loadstring(source)
+if not fn then
+	warn("[RYU] Auto Execute compile error: " .. tostring(compileError))
+	if job ~= "" and g.RYU_AUTOEXEC_LAST_JOB == job then g.RYU_AUTOEXEC_LAST_JOB = nil end
+	return
+end
+
+task.spawn(function()
+	local okRun, runError = pcall(fn)
+	if not okRun then warn("[RYU] Auto Execute runtime error: " .. tostring(runError)) end
+end)
+]==], url or "")
 end
 
 local function getQueueFunction()
@@ -1348,14 +1362,12 @@ tryQueueAutoExecute = function()
 		pushLog("Auto Execute: your executor has no queue_on_teleport")
 		return false
 	end
-
-	local fileName = findSourceFile()
-	if not fileName then
-		pushLog("Auto Execute: no local no-key script found. Save this file as " .. tostring(CONFIG.AUTO_EXECUTE_FILE) .. " in the executor workspace")
+	local url = CONFIG.AUTO_EXECUTE_URL
+	if type(url) ~= "string" or url == "" then
+		pushLog("Auto Execute: GitHub URL is missing")
 		return false
 	end
-
-	local ok, err = pcall(queueFn, buildAutoExecPayload(fileName))
+	local ok, err = pcall(queueFn, buildAutoExecPayload(url))
 	if not ok then
 		pushLog("Auto Execute: queue failed (" .. tostring(err) .. ")")
 		return false
@@ -1364,7 +1376,7 @@ tryQueueAutoExecute = function()
 	return true
 end
 
--- if a teleport fails the queued script is still waiting, so keep the flag as is
+-- A failed teleport must not leave the queue latch stuck ON; the next hop can queue again.
 end
 
 --// Fake Username & Overhead / Display Name Sync
@@ -2971,6 +2983,12 @@ local function findIndexByName(list, value)
 	return nil
 end
 
+local function npcSpotNameAt(slot)
+	local idx = multiNpcState.indices[slot]
+	local spot = idx and CONFIG.NPC_FARM_SPOTS[idx]
+	return spot and spot.Name or nil
+end
+
 local function collectConfig()
 	local pos = lastAlivePos or lastGrindPosition
 	if pos and lastSavedPosVec and (pos - lastSavedPosVec).Magnitude < 30 then
@@ -3022,6 +3040,12 @@ local function collectConfig()
 		NpcFarm = npcFarmEnabled,
 		StatFarm = statFarmEnabled,
 		NpcSpot = getSelectedNpcSpot().Name,
+		MultiNpcEnabled = multiNpcState.enabled,
+		MultiNpcStop2 = npcSpotNameAt(2) or "",
+		MultiNpcStop3 = npcSpotNameAt(3) or "",
+		MultiNpcSlot = multiNpcState.slot,
+		NPC_INSTANT_TP = CONFIG.NPC_INSTANT_TP,
+		NPC_TWEEN_SPEED = CONFIG.NPC_TWEEN_SPEED,
 		StatOption = getSelectedStatOption().Name,
 		StatGoalMode = statGoalMode,
 		StatGoalTarget = statGoalTargetText,
@@ -3125,6 +3149,7 @@ local function loadConfig()
 	bringNpcActive = bool("BringNpc", bringNpcActive)
 	bringOnlySelected = bool("BringOnlySelected", bringOnlySelected)
 	spherePunchActive = bool("SpherePunch", spherePunchActive)
+	multiNpcState.enabled = bool("MultiNpcEnabled", multiNpcState.enabled)
 	CONFIG.HIDE_SPHERE_EFFECT = bool("HideSphereFx", CONFIG.HIDE_SPHERE_EFFECT)
 
 	local function num(key, lo, hi, current)
@@ -3134,6 +3159,8 @@ local function loadConfig()
 	end
 	CONFIG.LEG_WEIGHT_NUMBER = math.floor(num("LEG_WEIGHT_NUMBER", 1, 9, CONFIG.LEG_WEIGHT_NUMBER))
 	CONFIG.BT_WEIGHT_NUMBER = math.floor(num("BT_WEIGHT_NUMBER", 1, 4, CONFIG.BT_WEIGHT_NUMBER))
+	CONFIG.NPC_INSTANT_TP = bool("NPC_INSTANT_TP", CONFIG.NPC_INSTANT_TP)
+	CONFIG.NPC_TWEEN_SPEED = math.floor(num("NPC_TWEEN_SPEED", 20, 1500, CONFIG.NPC_TWEEN_SPEED))
 	if data.GRIND_WEIGHT == "None" or data.GRIND_WEIGHT == "Leg" or data.GRIND_WEIGHT == "Fist" or data.GRIND_WEIGHT == "BT" then
 		CONFIG.GRIND_WEIGHT = data.GRIND_WEIGHT
 	end
@@ -3152,6 +3179,28 @@ local function loadConfig()
 
 	local ni = findIndexByName(CONFIG.NPC_FARM_SPOTS, data.NpcSpot)
 	if ni then selectedNpcIndex = ni end
+	multiNpcState.indices[1] = selectedNpcIndex
+	if type(data.MultiNpcStop2) == "string" then
+		multiNpcState.indices[2] = findIndexByName(CONFIG.NPC_FARM_SPOTS, data.MultiNpcStop2)
+	end
+	if type(data.MultiNpcStop3) == "string" then
+		multiNpcState.indices[3] = findIndexByName(CONFIG.NPC_FARM_SPOTS, data.MultiNpcStop3)
+	end
+	if multiNpcState.indices[2] == selectedNpcIndex then multiNpcState.indices[2] = nil end
+	if multiNpcState.indices[3] == selectedNpcIndex or multiNpcState.indices[3] == multiNpcState.indices[2] then
+		multiNpcState.indices[3] = nil
+	end
+	if multiNpcState.indices[2] == selectedNpcIndex then multiNpcState.indices[2] = nil end
+	if multiNpcState.indices[3] == selectedNpcIndex or multiNpcState.indices[3] == multiNpcState.indices[2] then
+		multiNpcState.indices[3] = nil
+	end
+	local savedNpcSlot = tonumber(data.MultiNpcSlot)
+	if savedNpcSlot then
+		savedNpcSlot = math.clamp(math.floor(savedNpcSlot + 0.5), 1, 3)
+		if multiNpcState.indices[savedNpcSlot] then multiNpcState.slot = savedNpcSlot else multiNpcState.slot = 1 end
+	else
+		multiNpcState.slot = 1
+	end
 	local si = findIndexByName(CONFIG.STAT_OPTIONS, data.StatOption)
 	if si then selectedStatIndex = si end
 
@@ -3199,7 +3248,7 @@ local function loadConfig()
 					tool = lastGrindToolName
 				end
 			else
-				local spot = getSelectedNpcSpot()
+				local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
 				pos, label = spot.Position + CONFIG.SPOT_OFFSET, spot.Name
 				tool = lastGrindToolName
 			end
@@ -3978,7 +4027,7 @@ end
 
 local RESPAWN_DESC = "Respawns you after death (also presses the game's Respawn button / remote if it has one)."
 local RETURN_DESC = "Teleports back to where you were before dying and re-equips your grinding tool."
-local AUTOEXEC_DESC = "Queues this no-key script for the next server hop. Save this exact file as RYU_Hub_No_Key.lua in the executor workspace; Auto Execute loads only that local file."
+local AUTOEXEC_DESC = "Queues this keyless GitHub source to reload after the next server hop. Uses the same raw URL as your loadstring."
 
 --// 2. MAIN PAGE
 local mainPage = pages["Dashboard"]
@@ -4734,6 +4783,13 @@ end
 --// 4. AUTO FARM NPC PAGE
 local farmPage = pages["NPC Farming"]
 
+local function saveNpcSettingsIfAuto()
+	if CONFIG.AUTO_SAVE_ENABLED then
+		local ok, why = saveConfig(false)
+		if not ok then pushLog("NPC config auto-save failed: " .. tostring(why)) end
+	end
+end
+
 local npcStatusRow = makeInstance("Frame", {
 	LayoutOrder = 1,
 	Size = UDim2.new(1, 0, 0, 52),
@@ -4814,13 +4870,14 @@ QUEST_API.npcDropdownRow, QUEST_API.setNpcDropdown = makeSearchDropdownRow(
 			end
 		end
 		pushLog("NPC Spot 1 -> " .. spot.Name)
+		saveNpcSettingsIfAuto()
 	end
 )
 
 local _, setMultiNpc = makeToggleRow(
 	farmPage, 3, "⇄", "Multi NPC Farm (Max 3)",
 	"Moves between up to three selected NPC areas, farming each before moving on.",
-	false,
+	multiNpcState.enabled,
 	function(on)
 		multiNpcState.enabled = on == true
 		multiNpcState.slot = 1
@@ -4842,6 +4899,7 @@ local _, setMultiNpc = makeToggleRow(
 			end
 		end
 		pushLog("Multi NPC Farm: " .. (multiNpcState.enabled and "ON" or "OFF"))
+		saveNpcSettingsIfAuto()
 	end
 )
 
@@ -4864,6 +4922,7 @@ local function setMultiNpcSelection(slot, idx, spot)
 		QUEST_API.npcReady = true
 	end
 	pushLog("Multi NPC Slot " .. tostring(slot) .. " -> " .. spot.Name)
+	saveNpcSettingsIfAuto()
 end
 
 local _, setNpcSlot2 = makeSearchDropdownRow(
@@ -4885,7 +4944,7 @@ makeToggleRow(
 	function(on)
 		CONFIG.NPC_INSTANT_TP = on == true
 		if npcFarmEnabled then
-			local spot = getSelectedNpcSpot()
+			local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
 			local pos = spot.Position + CONFIG.SPOT_OFFSET
 			if CONFIG.NPC_INSTANT_TP then
 				if QUEST_API.cancelNpcTravel then pcall(QUEST_API.cancelNpcTravel) end
@@ -4903,6 +4962,7 @@ makeToggleRow(
 			end
 		end
 		pushLog("Instant NPC TP: " .. (CONFIG.NPC_INSTANT_TP and "ON" or "OFF"))
+		saveNpcSettingsIfAuto()
 	end
 )
 
@@ -4987,12 +5047,30 @@ do
 		end
 	end)
 	UserInputService.InputEnded:Connect(function(input)
-		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
 			dragging = false
+			saveNpcSettingsIfAuto()
 		end
 	end)
 	setSpeed(CONFIG.NPC_TWEEN_SPEED or 65)
 end
+
+makeActionRow(
+	farmPage,
+	13,
+	"💾",
+	"Save NPC Settings",
+	"Saves your NPC spot, Multi NPC stops, farming toggles, travel mode and tween speed.",
+	"Save",
+	function()
+		local ok, why = saveConfig(true)
+		if ok then
+			pushLog("NPC settings saved: " .. getConfigFileName())
+		else
+			pushLog("NPC settings save failed: " .. tostring(why))
+		end
+	end
+)
 
 local _, setBringNpc = makeToggleRow(
 	farmPage,
@@ -5005,6 +5083,7 @@ local _, setBringNpc = makeToggleRow(
 		bringNpcActive = val
 		lastCacheRebuildTime = 0
 		pushLog("Auto Bring NPC: " .. (val and "ON" or "OFF"))
+		saveNpcSettingsIfAuto()
 	end
 )
 farmToggleSetters.BRING_NPC = setBringNpc
@@ -5019,6 +5098,7 @@ makeToggleRow(
 	function(val)
 		bringOnlySelected = val
 		pushLog("Bring Only Selected NPC: " .. (val and "ON" or "OFF"))
+		saveNpcSettingsIfAuto()
 	end
 )
 
@@ -5032,6 +5112,7 @@ local _, setSpherePunch = makeToggleRow(
 	function(val)
 		spherePunchActive = val
 		pushLog("Sphere Punch: " .. (val and "ON" or "OFF"))
+		saveNpcSettingsIfAuto()
 	end
 )
 farmToggleSetters.SPHERE_PUNCH = setSpherePunch
@@ -5046,6 +5127,7 @@ makeToggleRow(
 	function(val)
 		CONFIG.HIDE_SPHERE_EFFECT = val
 		pushLog("Hide Sphere Punch Effect: " .. (val and "ON" or "OFF"))
+		saveNpcSettingsIfAuto()
 	end
 )
 
@@ -5056,6 +5138,7 @@ makeToggleRow(farmPage, 10, "🕊", "Fly To NPC Spot",
 		CONFIG.FLY_TO_NPC = val
 		pushLog("Fly To NPC Spot: " .. (val and "ON" or "OFF"))
 		if npcFarmEnabled and QUEST_API.setNpcFarm then QUEST_API.setNpcFarm(true) end
+		saveNpcSettingsIfAuto()
 	end
 )
 
@@ -5073,7 +5156,7 @@ QUEST_API.setNpcFarm = function(on)
 		cachedTargetPart = nil
 		lastNpcScanTime = 0
 		lastCacheRebuildTime = 0
-		local spot = getSelectedNpcSpot()
+		local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
 		local pos = spot.Position + CONFIG.SPOT_OFFSET
 		recordGrindState(pos, spot.Name, nil)
 		if multiNpcState.enabled then
@@ -5093,8 +5176,9 @@ QUEST_API.setNpcFarm = function(on)
 		QUEST_API.npcReady = false
 		cachedTargetModel = nil
 		cachedTargetPart = nil
-		npcTargetStatus.Text = "Target: " .. getSelectedNpcSpot().Name .. " (Idle)"
+		npcTargetStatus.Text = "Target: " .. ((multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()).Name .. " (Idle)"
 	end
+	saveNpcSettingsIfAuto()
 end
 
 npcFarmToggleBtn.MouseButton1Click:Connect(function()
@@ -5128,6 +5212,7 @@ QUEST_API.selectNpc = function(name)
 				end
 				npcTargetStatus.Text = "Target: " .. spot.Name .. (npcFarmEnabled and " (Scanning)" or " (Idle)")
 				pushLog("NPC Spot -> " .. spot.Name)
+				saveNpcSettingsIfAuto()
 			end
 			return true
 		end
@@ -8936,36 +9021,81 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(14, 31),
 	Size = UDim2.new(1, -28, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | Live 3D preview",
-	TextColor3 = C.sub,
+	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | CYAN 3D boundary",
+	TextColor3 = Color3.fromRGB(0, 255, 255),
 	TextSize = 10,
 	Font = Enum.Font.Gotham,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, hopCard)
 
--- The nearby-player check uses Vector3.Magnitude, so its boundary is a true 3D sphere.
--- Show that same radius around the local HumanoidRootPart and update it live with the slider.
+-- The nearby-player check uses Vector3.Magnitude, so show the exact 3D spherical boundary.
+-- A wireframe cage is used instead of a nearly-transparent filled sphere so the full range is easy to see.
+-- Color: bright CYAN (0, 255, 255). Lines render on top of map geometry and scale in real studs.
 if genv.RYU_HUB_HOP_RADIUS_PREVIEW then
 	pcall(function() genv.RYU_HUB_HOP_RADIUS_PREVIEW:Destroy() end)
 end
-local hopRadiusAdornment = Instance.new("SphereHandleAdornment")
+
+local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255) -- bright cyan
+local hopRadiusAdornment = Instance.new("WireframeHandleAdornment")
 hopRadiusAdornment.Name = "RYUHubNearbyPlayerRadiusPreview"
-hopRadiusAdornment.Color3 = C.accent
-hopRadiusAdornment.Transparency = 0.90
-hopRadiusAdornment.Radius = CONFIG.AUTO_HOP_RADIUS
-hopRadiusAdornment.Shading = Enum.AdornShading.XRay
-hopRadiusAdornment.DoubleSided = true
+hopRadiusAdornment.Color3 = HOP_PREVIEW_COLOR
+hopRadiusAdornment.Transparency = 0
+hopRadiusAdornment.Thickness = 3
+hopRadiusAdornment.AlwaysOnTop = true
+hopRadiusAdornment.ZIndex = 10
 hopRadiusAdornment.Visible = true
-hopRadiusAdornment.CFrame = CFrame.new()
+hopRadiusAdornment.Scale = Vector3.new(CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS)
 hopRadiusAdornment.Parent = workspace
 genv.RYU_HUB_HOP_RADIUS_PREVIEW = hopRadiusAdornment
 
+-- Build a unit-sphere wireframe once. Scale is updated with the slider, so the outline
+-- always represents the configured radius without rebuilding hundreds of line segments.
+local function addHopPreviewSphereGeometry(adornment)
+	local SEGMENTS = 48
+	local TWO_PI = math.pi * 2
+
+	-- Latitude rings, including the equator.
+	for _, polar in ipairs({ math.pi / 4, math.pi / 3, math.pi / 2, math.pi * 2 / 3, math.pi * 3 / 4 }) do
+		local points = {}
+		local y = math.cos(polar)
+		local ringRadius = math.sin(polar)
+		for i = 0, SEGMENTS - 1 do
+			local angle = (i / SEGMENTS) * TWO_PI
+			table.insert(points, Vector3.new(math.cos(angle) * ringRadius, y, math.sin(angle) * ringRadius))
+		end
+		adornment:AddPath(points, true)
+	end
+
+	-- Meridians running from the north pole to the south pole.
+	for meridian = 0, 9 do
+		local azimuth = (meridian / 10) * TWO_PI
+		local points = {}
+		for i = 0, SEGMENTS do
+			local polar = (i / SEGMENTS) * math.pi
+			local ringRadius = math.sin(polar)
+			table.insert(points, Vector3.new(
+				math.cos(azimuth) * ringRadius,
+				math.cos(polar),
+				math.sin(azimuth) * ringRadius
+			))
+		end
+		adornment:AddPath(points, false)
+	end
+end
+
+local previewGeometryOK, previewGeometryError = pcall(addHopPreviewSphereGeometry, hopRadiusAdornment)
+if not previewGeometryOK then
+	pushLog("Nearby radius preview error: " .. tostring(previewGeometryError))
+end
+
 local function updateHopRadiusPreview()
 	if not hopRadiusAdornment.Parent then return end
-	hopRadiusAdornment.Radius = CONFIG.AUTO_HOP_RADIUS
+	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
+	hopRadiusAdornment.Scale = Vector3.new(radius, radius, radius)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
 	hopRadiusAdornment.Adornee = root
+	hopRadiusAdornment.Visible = root ~= nil and previewGeometryOK
 end
 
 player.CharacterAdded:Connect(function(char)
@@ -8973,7 +9103,8 @@ player.CharacterAdded:Connect(function(char)
 		local root = char:WaitForChild("HumanoidRootPart", 10)
 		if root and hopRadiusAdornment.Parent then
 			hopRadiusAdornment.Adornee = root
-			hopRadiusAdornment.Radius = CONFIG.AUTO_HOP_RADIUS
+			hopRadiusAdornment.Scale = Vector3.new(CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS)
+			hopRadiusAdornment.Visible = previewGeometryOK
 		end
 	end)
 end)
@@ -8981,6 +9112,7 @@ player.CharacterRemoving:Connect(function(char)
 	local adornee = hopRadiusAdornment.Adornee
 	if adornee and adornee:IsDescendantOf(char) then
 		hopRadiusAdornment.Adornee = nil
+		hopRadiusAdornment.Visible = false
 	end
 end)
 updateHopRadiusPreview()
@@ -9018,7 +9150,7 @@ local function setHopRadiusFromX(x)
 	alpha = (snapped - HOP_MIN) / HOP_SPAN
 	hopFill.Size = UDim2.new(alpha, 0, 1, 0)
 	hopKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
-	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | Live 3D preview"
+	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | CYAN 3D boundary"
 	updateHopRadiusPreview()
 end
 hopTrack.InputBegan:Connect(function(input)
