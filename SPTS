@@ -9021,98 +9021,166 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(14, 31),
 	Size = UDim2.new(1, -28, 0, 16),
 	BackgroundTransparency = 1,
-	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | CYAN 3D boundary",
+	Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | BRIGHT CYAN 3D rings",
 	TextColor3 = Color3.fromRGB(0, 255, 255),
 	TextSize = 10,
 	Font = Enum.Font.Gotham,
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, hopCard)
 
--- The nearby-player check uses Vector3.Magnitude, so show the exact 3D spherical boundary.
--- A wireframe cage is used instead of a nearly-transparent filled sphere so the full range is easy to see.
--- Color: bright CYAN (0, 255, 255). Lines render on top of map geometry and scale in real studs.
+-- The nearby-player check uses Vector3.Magnitude, so the exact boundary is a sphere.
+-- Draw it with actual local Neon parts (three perpendicular great-circle rings).
+-- This avoids relying on WireframeHandleAdornment rendering, which was not visible
+-- for this client setup. The rings are welded to HumanoidRootPart and follow it.
+-- Color: bright CYAN (RGB 0, 255, 255).
 if genv.RYU_HUB_HOP_RADIUS_PREVIEW then
 	pcall(function() genv.RYU_HUB_HOP_RADIUS_PREVIEW:Destroy() end)
 end
 
-local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255) -- bright cyan
-local hopRadiusAdornment = Instance.new("WireframeHandleAdornment")
-hopRadiusAdornment.Name = "RYUHubNearbyPlayerRadiusPreview"
-hopRadiusAdornment.Color3 = HOP_PREVIEW_COLOR
-hopRadiusAdornment.Transparency = 0
-hopRadiusAdornment.Thickness = 3
-hopRadiusAdornment.AlwaysOnTop = true
-hopRadiusAdornment.ZIndex = 10
-hopRadiusAdornment.Visible = true
-hopRadiusAdornment.Scale = Vector3.new(CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS)
-hopRadiusAdornment.Parent = workspace
-genv.RYU_HUB_HOP_RADIUS_PREVIEW = hopRadiusAdornment
+local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255)
+local HOP_RING_SEGMENTS = 64
+local hopPreviewFolder = nil
+local hopPreviewRoot = nil
+local hopPreviewSegments = {}
 
--- Build a unit-sphere wireframe once. Scale is updated with the slider, so the outline
--- always represents the configured radius without rebuilding hundreds of line segments.
-local function addHopPreviewSphereGeometry(adornment)
-	local SEGMENTS = 48
-	local TWO_PI = math.pi * 2
-
-	-- Latitude rings, including the equator.
-	for _, polar in ipairs({ math.pi / 4, math.pi / 3, math.pi / 2, math.pi * 2 / 3, math.pi * 3 / 4 }) do
-		local points = {}
-		local y = math.cos(polar)
-		local ringRadius = math.sin(polar)
-		for i = 0, SEGMENTS - 1 do
-			local angle = (i / SEGMENTS) * TWO_PI
-			table.insert(points, Vector3.new(math.cos(angle) * ringRadius, y, math.sin(angle) * ringRadius))
-		end
-		adornment:AddPath(points, true)
-	end
-
-	-- Meridians running from the north pole to the south pole.
-	for meridian = 0, 9 do
-		local azimuth = (meridian / 10) * TWO_PI
-		local points = {}
-		for i = 0, SEGMENTS do
-			local polar = (i / SEGMENTS) * math.pi
-			local ringRadius = math.sin(polar)
-			table.insert(points, Vector3.new(
-				math.cos(azimuth) * ringRadius,
-				math.cos(polar),
-				math.sin(azimuth) * ringRadius
-			))
-		end
-		adornment:AddPath(points, false)
+local function hopRingPoint(plane, angle, radius)
+	local c, sn = math.cos(angle) * radius, math.sin(angle) * radius
+	if plane == 1 then
+		return Vector3.new(c, 0, sn) -- horizontal ring (XZ)
+	elseif plane == 2 then
+		return Vector3.new(c, sn, 0) -- vertical ring (XY)
+	else
+		return Vector3.new(0, c, sn) -- vertical ring (YZ)
 	end
 end
 
-local previewGeometryOK, previewGeometryError = pcall(addHopPreviewSphereGeometry, hopRadiusAdornment)
-if not previewGeometryOK then
-	pushLog("Nearby radius preview error: " .. tostring(previewGeometryError))
+local function hopSegmentFrame(a, b)
+	local delta = b - a
+	local length = math.max(delta.Magnitude, 0.01)
+	local midpoint = (a + b) * 0.5
+	local direction = delta.Unit
+	local look
+	if math.abs(direction:Dot(Vector3.new(0, 1, 0))) > 0.98 then
+		look = CFrame.lookAt(midpoint, midpoint + direction, Vector3.new(1, 0, 0))
+	else
+		look = CFrame.lookAt(midpoint, midpoint + direction)
+	end
+	-- Block parts are long on local X; rotate local X onto the segment direction.
+	return look * CFrame.Angles(0, math.pi * 0.5, 0), length
+end
+
+local function updateHopPreviewSegments(root, radius)
+	local thickness = math.clamp(0.35 + radius * 0.001, 0.45, 5)
+	for _, entry in ipairs(hopPreviewSegments) do
+		local a = hopRingPoint(entry.Plane, entry.Index / HOP_RING_SEGMENTS * math.pi * 2, radius)
+		local b = hopRingPoint(entry.Plane, (entry.Index + 1) / HOP_RING_SEGMENTS * math.pi * 2, radius)
+		local localFrame, length = hopSegmentFrame(a, b)
+		entry.Part.Size = Vector3.new(length + thickness * 0.4, thickness, thickness)
+		-- Update the weld offset so radius changes do not detach the segment.
+		entry.Weld.C0 = localFrame
+		entry.Part.CFrame = root.CFrame * localFrame
+	end
+end
+
+local function destroyHopPreview()
+	if hopPreviewFolder then
+		pcall(function() hopPreviewFolder:Destroy() end)
+	end
+	hopPreviewFolder = nil
+	hopPreviewRoot = nil
+	table.clear(hopPreviewSegments)
+	if genv.RYU_HUB_HOP_RADIUS_PREVIEW then
+		genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
+	end
+end
+
+local function buildHopPreview(root)
+	destroyHopPreview()
+	local folder = Instance.new("Folder")
+	folder.Name = "RYUHubNearbyPlayerRadiusPreview"
+	folder.Parent = workspace
+	hopPreviewFolder = folder
+	hopPreviewRoot = root
+	genv.RYU_HUB_HOP_RADIUS_PREVIEW = folder
+
+	for plane = 1, 3 do
+		for index = 0, HOP_RING_SEGMENTS - 1 do
+			local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
+			local a = hopRingPoint(plane, index / HOP_RING_SEGMENTS * math.pi * 2, radius)
+			local b = hopRingPoint(plane, (index + 1) / HOP_RING_SEGMENTS * math.pi * 2, radius)
+			local localFrame, length = hopSegmentFrame(a, b)
+			local thickness = math.clamp(0.35 + radius * 0.001, 0.45, 5)
+
+			local part = Instance.new("Part")
+			part.Name = "RadiusRingSegment"
+			part.Anchored = true -- position and weld first, then release it
+			part.CanCollide = false
+			part.CanTouch = false
+			part.CanQuery = false
+			part.Massless = true
+			part.CastShadow = false
+			part.Locked = true
+			part.Material = Enum.Material.Neon
+			part.Color = HOP_PREVIEW_COLOR
+			part.Transparency = 0
+			part.Size = Vector3.new(length + thickness * 0.4, thickness, thickness)
+			part.CFrame = root.CFrame * localFrame
+			part.Parent = folder
+
+			local weld = Instance.new("Weld")
+			weld.Name = "RadiusFollowWeld"
+			weld.Part0 = root
+			weld.Part1 = part
+			weld.C0 = localFrame
+			weld.C1 = CFrame.new()
+			weld.Parent = part
+			part.Anchored = false
+
+			table.insert(hopPreviewSegments, {
+				Part = part,
+				Weld = weld,
+				Plane = plane,
+				Index = index,
+			})
+		end
+	end
+
+	updateHopPreviewSegments(root, math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX))
 end
 
 local function updateHopRadiusPreview()
-	if not hopRadiusAdornment.Parent then return end
-	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
-	hopRadiusAdornment.Scale = Vector3.new(radius, radius, radius)
 	local char = player.Character
 	local root = char and char:FindFirstChild("HumanoidRootPart")
-	hopRadiusAdornment.Adornee = root
-	hopRadiusAdornment.Visible = root ~= nil and previewGeometryOK
+	if not root then
+		destroyHopPreview()
+		return
+	end
+
+	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or HOP_MIN, HOP_MIN, HOP_MAX)
+	if root ~= hopPreviewRoot or not hopPreviewFolder or not hopPreviewFolder.Parent then
+		local ok, err = pcall(buildHopPreview, root)
+		if not ok then
+			pushLog("Nearby radius preview error: " .. tostring(err))
+			destroyHopPreview()
+		end
+	else
+		local ok, err = pcall(updateHopPreviewSegments, root, radius)
+		if not ok then
+			pushLog("Nearby radius update error: " .. tostring(err))
+			destroyHopPreview()
+		end
+	end
 end
 
 player.CharacterAdded:Connect(function(char)
 	task.spawn(function()
 		local root = char:WaitForChild("HumanoidRootPart", 10)
-		if root and hopRadiusAdornment.Parent then
-			hopRadiusAdornment.Adornee = root
-			hopRadiusAdornment.Scale = Vector3.new(CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS, CONFIG.AUTO_HOP_RADIUS)
-			hopRadiusAdornment.Visible = previewGeometryOK
-		end
+		if root then updateHopRadiusPreview() end
 	end)
 end)
 player.CharacterRemoving:Connect(function(char)
-	local adornee = hopRadiusAdornment.Adornee
-	if adornee and adornee:IsDescendantOf(char) then
-		hopRadiusAdornment.Adornee = nil
-		hopRadiusAdornment.Visible = false
+	if hopPreviewRoot and hopPreviewRoot:IsDescendantOf(char) then
+		destroyHopPreview()
 	end
 end)
 updateHopRadiusPreview()
@@ -9150,7 +9218,7 @@ local function setHopRadiusFromX(x)
 	alpha = (snapped - HOP_MIN) / HOP_SPAN
 	hopFill.Size = UDim2.new(alpha, 0, 1, 0)
 	hopKnob.Position = UDim2.new(alpha, 0, 0.5, 0)
-	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | CYAN 3D boundary"
+	hopRadiusLabel.Text = "Detection radius: " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " studs | BRIGHT CYAN 3D rings"
 	updateHopRadiusPreview()
 end
 hopTrack.InputBegan:Connect(function(input)
