@@ -8557,16 +8557,19 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 }, hopCard)
 
 -- Exact Nearby Player radius preview.
--- A faint SphereHandleAdornment shows the full 3D volume, while one
--- WireframeHandleAdornment adds three clear great-circle boundary rings.
--- Both adorn the exact same root part and use the same radius as findNearbyPlayer().
--- No world-space Part spam, RenderStepped loop, or camera-relative math is used.
--- Visible color: bright cyan, RGB (0, 255, 255).
+-- All geometry is Adornee-relative to the same root used by the detector.
+-- The center marker sits at Vector3.zero; the radial guide runs from the
+-- character's root center to exactly AUTO_HOP_RADIUS studs along local +X.
+-- The BillboardGui follows that same root and displays the selected distance.
+-- IMPORTANT: Do not write SphereHandleAdornment.DoubleSided; it is hidden and
+-- not script-writable in normal LocalScripts, and doing so aborts preview creation.
 local destroyedOldPreviews = {}
 for _, previewName in ipairs({
 	"RYU_HUB_HOP_RADIUS_PREVIEW",
 	"RYU_HUB_HOP_RADIUS_SPHERE",
 	"RYU_HUB_HOP_RADIUS_VOLUME",
+	"RYU_HUB_HOP_RADIUS_CENTER",
+	"RYU_HUB_HOP_RADIUS_DISTANCE_GUI",
 }) do
 	local oldPreview = genv[previewName]
 	if oldPreview and not destroyedOldPreviews[oldPreview] then
@@ -8579,6 +8582,9 @@ end
 local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255)
 local hopPreviewVolume = nil -- WireframeHandleAdornment
 local hopPreviewShell = nil -- translucent SphereHandleAdornment
+local hopPreviewCenter = nil -- small SphereHandleAdornment at the exact center
+local hopPreviewDistanceGui = nil -- BillboardGui parented to PlayerGui, adorned to root
+local hopPreviewDistanceText = nil
 local hopPreviewAdornee = nil
 local hopPreviewRadius = nil
 local waitingPreviewCharacter = nil
@@ -8588,28 +8594,36 @@ local function getHopPreviewRoot(char)
 end
 
 local function setHopPreviewVisible(visible)
-	if hopPreviewVolume then hopPreviewVolume.Visible = visible == true end
-	if hopPreviewShell then hopPreviewShell.Visible = visible == true end
+	local show = visible == true
+	if hopPreviewVolume then hopPreviewVolume.Visible = show end
+	if hopPreviewShell then hopPreviewShell.Visible = show end
+	if hopPreviewCenter then hopPreviewCenter.Visible = show end
+	if hopPreviewDistanceGui then hopPreviewDistanceGui.Enabled = show end
 end
 
 local function destroyHopPreview()
-	if hopPreviewVolume then pcall(function() hopPreviewVolume:Destroy() end) end
-	if hopPreviewShell then pcall(function() hopPreviewShell:Destroy() end) end
+	for _, object in ipairs({ hopPreviewVolume, hopPreviewShell, hopPreviewCenter, hopPreviewDistanceGui }) do
+		if object then pcall(function() object:Destroy() end) end
+	end
 	hopPreviewVolume = nil
 	hopPreviewShell = nil
+	hopPreviewCenter = nil
+	hopPreviewDistanceGui = nil
+	hopPreviewDistanceText = nil
 	hopPreviewAdornee = nil
 	hopPreviewRadius = nil
 	genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
 	genv.RYU_HUB_HOP_RADIUS_SPHERE = nil
 	genv.RYU_HUB_HOP_RADIUS_VOLUME = nil
+	genv.RYU_HUB_HOP_RADIUS_CENTER = nil
+	genv.RYU_HUB_HOP_RADIUS_DISTANCE_GUI = nil
 end
 
--- Draw three perpendicular great circles as one local WireframeHandleAdornment.
--- AddPath coordinates are relative to the exact BasePart used by the detector, so
--- the preview follows the player without RenderStepped, world-space parts or camera math.
+-- Draw three perpendicular great-circles plus a visible radius measurement line.
+-- AddPath/AddLine points are relative to the center of the Adornee (the player's root).
 local function drawHopRadiusGeometry(wireframe, radius)
 	wireframe:Clear()
-	local segments = 48 -- 144 line segments total; built only at creation / slider changes
+	local segments = 48 -- static drawing: rebuilt only at creation / slider changes
 	for plane = 1, 3 do
 		local points = table.create(segments)
 		for i = 0, segments - 1 do
@@ -8618,13 +8632,63 @@ local function drawHopRadiusGeometry(wireframe, radius)
 			if plane == 1 then
 				points[#points + 1] = Vector3.new(c, sn, 0) -- XY
 			elseif plane == 2 then
-				points[#points + 1] = Vector3.new(c, 0, sn) -- XZ
+				points[#points + 1] = Vector3.new(c, 0, sn) -- XZ / horizontal equator
 			else
 				points[#points + 1] = Vector3.new(0, c, sn) -- YZ
 			end
 		end
 		wireframe:AddPath(points, true)
 	end
+	-- This is the actual radius: starts at your root center and ends at the boundary.
+	wireframe:AddLine(Vector3.zero, Vector3.new(radius, 0, 0))
+end
+
+local function makeHopRadiusDistanceGui(root, radius, parent)
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "RYUHubNearbyRadiusDistance"
+	billboard.Adornee = root
+	billboard.AlwaysOnTop = true
+	billboard.LightInfluence = 0
+	billboard.MaxDistance = 10000
+	billboard.Size = UDim2.fromOffset(190, 46)
+	billboard.StudsOffsetWorldSpace = Vector3.new(0, 3.8, 0)
+	billboard.Enabled = true
+
+	local frame = Instance.new("Frame")
+	frame.Name = "DistancePanel"
+	frame.Size = UDim2.fromScale(1, 1)
+	frame.BackgroundColor3 = Color3.fromRGB(8, 18, 22)
+	frame.BackgroundTransparency = 0.12
+	frame.BorderSizePixel = 0
+	frame.Parent = billboard
+
+	local corner = Instance.new("UICorner")
+	corner.CornerRadius = UDim.new(0, 7)
+	corner.Parent = frame
+
+	local outline = Instance.new("UIStroke")
+	outline.Color = HOP_PREVIEW_COLOR
+	outline.Thickness = 1.5
+	outline.Transparency = 0.05
+	outline.Parent = frame
+
+	local textLabel = Instance.new("TextLabel")
+	textLabel.Name = "DistanceText"
+	textLabel.Size = UDim2.fromScale(1, 1)
+	textLabel.BackgroundTransparency = 1
+	textLabel.Text = string.format("RADIUS: %d STUDS\nCENTER: YOUR CHARACTER", radius)
+	textLabel.TextColor3 = HOP_PREVIEW_COLOR
+	textLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	textLabel.TextStrokeTransparency = 0.25
+	textLabel.TextSize = 12
+	textLabel.Font = Enum.Font.GothamBlack
+	textLabel.TextWrapped = true
+	textLabel.TextXAlignment = Enum.TextXAlignment.Center
+	textLabel.TextYAlignment = Enum.TextYAlignment.Center
+	textLabel.Parent = frame
+
+	billboard.Parent = parent
+	return billboard, textLabel
 end
 
 local function buildHopPreview(root)
@@ -8632,60 +8696,89 @@ local function buildHopPreview(root)
 	if not (root and root:IsA("BasePart") and root.Parent) then return false end
 
 	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, HOP_MIN, HOP_MAX)
-	local createdShell, createdWire = nil, nil
+	local created = {}
 	local ok, result = pcall(function()
 		local pg = player:WaitForChild("PlayerGui")
 
-		-- Light translucent shell makes the actual 3D volume obvious at a glance.
+		-- A faint cyan shell makes the 3D detection volume understandable.
 		local shell = Instance.new("SphereHandleAdornment")
-		createdShell = shell
+		created[#created + 1] = shell
 		shell.Name = "RYUHubNearbyPlayerRadiusShell"
 		shell.Adornee = root
 		shell.CFrame = CFrame.new()
 		shell.SizeRelativeOffset = Vector3.zero
 		shell.Radius = radius
 		shell.Color3 = HOP_PREVIEW_COLOR
-		shell.Transparency = 0.94
-		shell.DoubleSided = true
+		shell.Transparency = 0.965
 		shell.Shading = Enum.AdornShading.AlwaysOnTop
 		shell.AdornCullingMode = Enum.AdornCullingMode.Never
-		shell.ZIndex = 9
+		shell.ZIndex = 8
 		shell.Visible = true
 		shell.Parent = pg
 
-		-- Opaque wireframe rings make the exact sphere boundary easy to see.
-		local adornment = Instance.new("WireframeHandleAdornment")
-		createdWire = adornment
-		adornment.Name = "RYUHubNearbyPlayerRadius"
-		adornment.Adornee = root
-		adornment.CFrame = CFrame.new() -- exact root center, no vertical offset
-		adornment.SizeRelativeOffset = Vector3.zero
-		adornment.Scale = Vector3.one
-		adornment.Color3 = HOP_PREVIEW_COLOR
-		adornment.Transparency = 0
-		adornment.Thickness = 2
-		adornment.AlwaysOnTop = true
-		adornment.AdornCullingMode = Enum.AdornCullingMode.Never
-		adornment.ZIndex = 10
-		adornment.Visible = true
-		drawHopRadiusGeometry(adornment, radius)
-		adornment.Parent = pg
-		return { Wire = adornment, Shell = shell }
+		-- Opaque boundary rings, all centered on the exact detector root.
+		local wire = Instance.new("WireframeHandleAdornment")
+		created[#created + 1] = wire
+		wire.Name = "RYUHubNearbyPlayerRadiusBoundary"
+		wire.Adornee = root
+		wire.CFrame = CFrame.new()
+		wire.SizeRelativeOffset = Vector3.zero
+		wire.Scale = Vector3.one
+		wire.Color3 = HOP_PREVIEW_COLOR
+		wire.Transparency = 0
+		wire.Thickness = 3
+		wire.AlwaysOnTop = true
+		wire.AdornCullingMode = Enum.AdornCullingMode.Never
+		wire.ZIndex = 10
+		wire.Visible = true
+		drawHopRadiusGeometry(wire, radius)
+		wire.Parent = pg
+
+		-- Small bright marker at Vector3.zero: the sphere's exact center is your character root.
+		local center = Instance.new("SphereHandleAdornment")
+		created[#created + 1] = center
+		center.Name = "RYUHubNearbyPlayerRadiusCenter"
+		center.Adornee = root
+		center.CFrame = CFrame.new()
+		center.SizeRelativeOffset = Vector3.zero
+		center.Radius = 1.1
+		center.Color3 = HOP_PREVIEW_COLOR
+		center.Transparency = 0
+		center.Shading = Enum.AdornShading.AlwaysOnTop
+		center.AdornCullingMode = Enum.AdornCullingMode.Never
+		center.ZIndex = 10
+		center.Visible = true
+		center.Parent = pg
+
+		-- Floating numeric readout is attached to the same root; it cannot drift to world origin.
+		local distanceGui, distanceText = makeHopRadiusDistanceGui(root, radius, pg)
+		created[#created + 1] = distanceGui
+		return {
+			Wire = wire,
+			Shell = shell,
+			Center = center,
+			DistanceGui = distanceGui,
+			DistanceText = distanceText,
+		}
 	end)
-	if not ok or not result or not result.Wire or not result.Shell then
-		if createdWire then pcall(function() createdWire:Destroy() end) end
-		if createdShell then pcall(function() createdShell:Destroy() end) end
-		warn("[RYU] Nearby radius adornments could not be created: " .. tostring(result))
+	if not ok or not result or not result.Wire or not result.Shell or not result.Center or not result.DistanceGui then
+		for _, object in ipairs(created) do pcall(function() object:Destroy() end) end
+		warn("[RYU] Nearby radius preview creation failed: " .. tostring(result))
 		return false
 	end
 
 	hopPreviewVolume = result.Wire
 	hopPreviewShell = result.Shell
+	hopPreviewCenter = result.Center
+	hopPreviewDistanceGui = result.DistanceGui
+	hopPreviewDistanceText = result.DistanceText
 	hopPreviewAdornee = root
 	hopPreviewRadius = radius
 	genv.RYU_HUB_HOP_RADIUS_PREVIEW = result.Wire
 	genv.RYU_HUB_HOP_RADIUS_SPHERE = result.Shell
 	genv.RYU_HUB_HOP_RADIUS_VOLUME = result.Wire
+	genv.RYU_HUB_HOP_RADIUS_CENTER = result.Center
+	genv.RYU_HUB_HOP_RADIUS_DISTANCE_GUI = result.DistanceGui
 	return true
 end
 
@@ -8725,10 +8818,14 @@ updateHopRadiusPreview = function()
 		return false
 	end
 
-	if not hopPreviewVolume or not hopPreviewVolume.Parent or not hopPreviewShell or not hopPreviewShell.Parent or hopPreviewAdornee ~= root then
+	if not hopPreviewVolume or not hopPreviewVolume.Parent
+		or not hopPreviewShell or not hopPreviewShell.Parent
+		or not hopPreviewCenter or not hopPreviewCenter.Parent
+		or not hopPreviewDistanceGui or not hopPreviewDistanceGui.Parent
+		or hopPreviewAdornee ~= root then
 		local ok, built = pcall(buildHopPreview, root)
 		if not ok or built ~= true then
-			pushLog("Nearby radius preview could not attach: " .. tostring(ok and "wireframe unavailable" or built))
+			pushLog("Nearby radius preview could not attach: " .. tostring(ok and "adornment creation failed" or built))
 			destroyHopPreview()
 			return false
 		end
@@ -8739,6 +8836,9 @@ updateHopRadiusPreview = function()
 		local ok, err = pcall(function()
 			hopPreviewShell.Radius = radius
 			drawHopRadiusGeometry(hopPreviewVolume, radius)
+			if hopPreviewDistanceText then
+				hopPreviewDistanceText.Text = string.format("RADIUS: %d STUDS\nCENTER: YOUR CHARACTER", radius)
+			end
 		end)
 		if not ok then
 			warn("[RYU] Nearby radius redraw failed: " .. tostring(err))
