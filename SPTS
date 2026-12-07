@@ -114,7 +114,7 @@ local CONFIG = {
 
 	-- Save Config
 	CONFIG_FILE_BASE      = "RYU_Hub_Config", -- file becomes RYU_Hub_Config_<UserId>.json
-	AUTO_SAVE_ENABLED     = false,            -- turned on automatically by the Save Config button
+	AUTO_SAVE_ENABLED     = true,             -- always ON by default; periodic + event-triggered saves
 	AUTO_RESUME_ENABLED   = true,             -- on rejoin: re-enable farms + tween back
 
 	-- Decal ID: 12657083040
@@ -370,6 +370,7 @@ local isSmallSize = false
 local isAnimatingWindow = false
 local pendingRespawnReturn = nil
 local autoExecQueued = false
+local saveConfig -- forward declaration: death/reset/GUI shutdown can force a save
 
 local cachedTargetModel = nil
 local cachedTargetPart = nil
@@ -2252,6 +2253,8 @@ local function hookCharacterDeath(char)
 		handled = true
 		QUEST_API.statReady = false -- nothing is equipped / farmed until the next trip has landed
 		QUEST_API.npcReady = false
+		-- Persist active farm/toggle state at the death event instead of waiting for the next autosave tick.
+		if saveConfig then pcall(saveConfig, true) end
 
 		if DT.enabled then
 			if DT.handleDeath then pcall(DT.handleDeath) end
@@ -2308,6 +2311,7 @@ local function hookCharacterDeath(char)
 			if not handled and hum.Health <= 0 then
 				onDeath()
 			end
+			if saveConfig then pcall(saveConfig, true) end
 		end
 	end))
 end
@@ -2353,6 +2357,11 @@ genv.RYU_HUB_TRACK_CONNECTION(player.CharacterAdded:Connect(function(char)
 		returnToSpot(info)
 		QUEST_API.respawnReturn = false
 	end
+
+	-- Keep the selected farms and options persisted after a manual reset/respawn too.
+	task.delay(2, function()
+		if isCurrent() and player.Character == char and saveConfig then pcall(saveConfig, true) end
+	end)
 
 	if copiedTargetUserId then
 		task.defer(function()
@@ -2403,13 +2412,35 @@ local function npcSpotNameAt(slot)
 	return spot and spot.Name or nil
 end
 
+local CONFIG_PERSIST_EXCLUDE = {
+	TITLE = true, SUBTITLE = true,
+	AUTO_EXECUTE_URL = true, AUTO_EXECUTE_FILE = true, AUTO_EXECUTE_FILE_ALT = true,
+	CONFIG_FILE_BASE = true, BACKGROUND_IMAGE = true, MINIMIZED_LOGO_IMAGE = true,
+	FS_TOOL_NAME = true, PSY_TOOL_NAME = true,
+	}
+
+local function collectConfigScalars()
+	local booleans, strings = {}, {}
+	for key, value in pairs(CONFIG) do
+		if not CONFIG_PERSIST_EXCLUDE[key] then
+			if type(value) == "boolean" then
+				booleans[key] = value
+			elseif type(value) == "string" then
+				strings[key] = value
+			end
+		end
+	end
+	return { Booleans = booleans, Strings = strings }
+end
+
 local function collectConfig()
 	local pos = lastAlivePos or lastGrindPosition
 	if pos and lastSavedPosVec and (pos - lastSavedPosVec).Magnitude < 30 then
 		pos = lastSavedPosVec -- avoid rewriting the file for tiny movements
 	end
 	return {
-		Version = 3,
+		Version = 5,
+		ConfigScalars = collectConfigScalars(),
 		AUTO_RESPAWN = CONFIG.AUTO_RESPAWN,
 		RETURN_ON_RESPAWN = CONFIG.RETURN_ON_RESPAWN,
 		AUTO_SATH_QUEST = CONFIG.AUTO_SATH_QUEST,
@@ -2476,14 +2507,17 @@ local function collectConfig()
 	}
 end
 
-local function saveConfig(force)
+saveConfig = function(force)
 	if not CAN_FILE then
 		return false, "executor has no writefile/readfile"
 	end
-	local data = collectConfig()
+	local okCollect, data = pcall(collectConfig)
+	if not okCollect or type(data) ~= "table" then
+		return false, "could not collect current settings: " .. tostring(data)
+	end
 	local okEnc, json = pcall(function() return HttpService:JSONEncode(data) end)
 	if not okEnc then
-		return false, "could not encode config"
+		return false, "could not encode config: " .. tostring(json)
 	end
 	if not force and json == lastSavedJson then
 		return true
@@ -2529,6 +2563,30 @@ local function loadConfig()
 		return current
 	end
 
+	-- Restore every persisted feature boolean/user string whose current source default still exists.
+	-- This is type-checked and excludes source URLs/assets/tool constants; explicit validators below
+	-- remain authoritative for bounded numbers and structured selections.
+	if type(data.ConfigScalars) == "table" then
+		local savedBooleans = data.ConfigScalars.Booleans
+		if type(savedBooleans) == "table" then
+			for key, value in pairs(savedBooleans) do
+				if type(key) == "string" and not CONFIG_PERSIST_EXCLUDE[key]
+					and type(CONFIG[key]) == "boolean" and type(value) == "boolean" then
+					CONFIG[key] = value
+				end
+			end
+		end
+		local savedStrings = data.ConfigScalars.Strings
+		if type(savedStrings) == "table" then
+			for key, value in pairs(savedStrings) do
+				if type(key) == "string" and not CONFIG_PERSIST_EXCLUDE[key]
+					and type(CONFIG[key]) == "string" and type(value) == "string" then
+					CONFIG[key] = value
+				end
+			end
+		end
+	end
+
 	CONFIG.AUTO_RESPAWN = bool("AUTO_RESPAWN", CONFIG.AUTO_RESPAWN)
 	CONFIG.RETURN_ON_RESPAWN = bool("RETURN_ON_RESPAWN", CONFIG.RETURN_ON_RESPAWN)
 	CONFIG.AUTO_SATH_QUEST = bool("AUTO_SATH_QUEST", CONFIG.AUTO_SATH_QUEST)
@@ -2562,7 +2620,7 @@ local function loadConfig()
 		if r then CONFIG.AUTO_HOP_RADIUS = math.clamp(math.floor(r + 0.5), 25, 5000) end
 	end
 	CONFIG.FAKE_USERNAME = str("FAKE_USERNAME", CONFIG.FAKE_USERNAME)
-	CONFIG.AUTO_SAVE_ENABLED = bool("AUTO_SAVE_ENABLED", CONFIG.AUTO_SAVE_ENABLED)
+	CONFIG.AUTO_SAVE_ENABLED = true -- new version keeps autosave enabled for all features by default
 	CONFIG.AUTO_RESUME_ENABLED = bool("AUTO_RESUME_ENABLED", CONFIG.AUTO_RESUME_ENABLED)
 	bringNpcActive = bool("BringNpc", bringNpcActive)
 	bringOnlySelected = bool("BringOnlySelected", bringOnlySelected)
@@ -2722,6 +2780,8 @@ local gui = makeInstance("ScreenGui", {
 }, playerGui)
 
 gui.Destroying:Connect(function()
+	-- Capture the latest enabled features before the UI / worker loops are torn down.
+	if saveConfig then pcall(saveConfig, true) end
 	-- Invalidate this instance even when another script destroys the GUI directly.
 	-- Re-execution immediately installs a new token after destroying the previous GUI.
 	if genv.RYU_HUB_TOKEN == instanceToken then
@@ -8556,10 +8616,15 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 	TextXAlignment = Enum.TextXAlignment.Left,
 }, hopCard)
 
--- Exact Nearby Player radius preview.
--- Only the 3D boundary rings are created. The adornment is parented to and
--- adorning the exact root part used by the detector, with zero local offset.
--- No character UI, billboard, center orb, or filled sphere is created.
+-- Exact Nearby Player radius visualization and detection boundary.
+-- The three rings are built from Beam segments whose Attachments are CHILDREN OF
+-- the exact local BasePart returned by getNearbyPlayerRoot(), which is also the
+-- root used by findNearbyPlayer(). Attachments live on that root at local offsets;
+-- Beam render objects live in Workspace and connect those moving endpoints. This
+-- means the rings follow the character without camera-space placement or a render loop.
+-- adornment CFrame offsets, welded Parts, head UI, or a RenderStepped position loop.
+-- Color: bright cyan RGB(0, 255, 255). All ring segments use the same radius
+-- value that findNearbyPlayer() tests with a 3D squared-distance comparison.
 local destroyedOldPreviews = {}
 for _, previewName in ipairs({
 	"RYU_HUB_HOP_RADIUS_PREVIEW",
@@ -8576,60 +8641,82 @@ for _, previewName in ipairs({
 	genv[previewName] = nil
 end
 
--- Also remove legacy radius visuals by exact instance name in case an older
--- script copy lost its getgenv references before the current version started.
 local legacyRadiusVisualNames = {
 	RYUHubNearbyRadiusDistance = true,
 	RYUHubNearbyPlayerRadiusShell = true,
 	RYUHubNearbyPlayerRadiusCenter = true,
 	RYUHubNearbyPlayerRadiusBoundary = true,
 	RYUHubNearbyPlayerRadiusRings = true,
-	RYUHubNearbyRadiusDistance = true,
+	RYUHubNearbyPlayerRadius = true,
+	RYUHubNearbyRadius3D = true,
+	RYUHubNearbyRadius3D_Beam = true,
+	RYUHubHopRadiusBeamRender = true,
 }
 local function removeLegacyRadiusVisuals(container)
 	if not container then return end
 	for _, object in ipairs(container:GetDescendants()) do
-		if legacyRadiusVisualNames[object.Name] then
+		local name = object.Name
+		local isOldRingPart = string.sub(name, 1, 30) == "RYUHubNearbyRadius_Attachment_"
+			or string.sub(name, 1, 24) == "RYUHubNearbyRadius_Beam_"
+		if legacyRadiusVisualNames[name] or isOldRingPart then
 			pcall(function() object:Destroy() end)
 		end
 	end
 end
 removeLegacyRadiusVisuals(player:FindFirstChild("PlayerGui"))
 removeLegacyRadiusVisuals(player.Character)
--- Older versions parented the boundary directly to Workspace; remove those too.
-for _, legacyName in ipairs({ "RYUHubNearbyPlayerRadiusBoundary", "RYUHubNearbyPlayerRadiusRings" }) do
-	local legacyWorldAdornment = workspace:FindFirstChild(legacyName)
-	if legacyWorldAdornment then pcall(function() legacyWorldAdornment:Destroy() end) end
+removeLegacyRadiusVisuals(workspace.CurrentCamera)
+for _, legacyName in ipairs({
+	"RYUHubNearbyPlayerRadiusBoundary", "RYUHubNearbyPlayerRadiusRings",
+	"RYUHubNearbyPlayerRadius", "RYUHubNearbyRadius3D",
+	"RYUHubHopRadiusBeamRender",
+}) do
+	local legacy = workspace:FindFirstChild(legacyName)
+	if legacy then pcall(function() legacy:Destroy() end) end
 end
 
 local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255)
-local hopPreviewVolume = nil -- one character-attached WireframeHandleAdornment: rings only
-local hopPreviewAdornee = nil
+local HOP_RING_SEGMENTS = 24 -- 72 short Beam segments total: 3 circles x 24
+local HOP_RING_WIDTH = 0.65
+local hopPreviewFolder = nil
+local hopPreviewRoot = nil
 local hopPreviewRadius = nil
+local hopPreviewAttachments = {}
+local hopPreviewBeams = {}
 local waitingPreviewCharacter = nil
 
 local function getHopPreviewRoot(char)
-	if not char then return nil end
-	-- The visual sphere's origin must be the actual character root, never a
-	-- head, torso, arbitrary PrimaryPart, screen position, or Workspace origin.
-	local root = char:FindFirstChild("HumanoidRootPart")
-	if root and root:IsA("BasePart") then return root end
-	return nil
+	-- Share root selection with findNearbyPlayer(); never use a different origin for the drawing.
+	return getNearbyPlayerRoot(char)
 end
 
 local function setHopPreviewVisible(visible)
-	if hopPreviewVolume then
-		hopPreviewVolume.Visible = visible == true
+	for _, beam in ipairs(hopPreviewBeams) do
+		if beam and beam.Parent then beam.Enabled = visible == true end
 	end
 end
 
 local function destroyHopPreview()
-	if hopPreviewVolume then
-		pcall(function() hopPreviewVolume:Destroy() end)
+	if hopPreviewFolder then
+		pcall(function() hopPreviewFolder:Destroy() end)
 	end
-	hopPreviewVolume = nil
-	hopPreviewAdornee = nil
+	for _, group in ipairs(hopPreviewAttachments) do
+		if type(group) == "table" then
+			for _, attachment in ipairs(group) do
+				if attachment and attachment.Parent then
+					pcall(function() attachment:Destroy() end)
+				end
+			end
+		elseif typeof(group) == "Instance" and group.Parent then
+			-- Backward compatibility if an earlier build stored a flat attachment list.
+			pcall(function() group:Destroy() end)
+		end
+	end
+	hopPreviewFolder = nil
+	hopPreviewRoot = nil
 	hopPreviewRadius = nil
+	table.clear(hopPreviewAttachments)
+	table.clear(hopPreviewBeams)
 	genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
 	genv.RYU_HUB_HOP_RADIUS_SPHERE = nil
 	genv.RYU_HUB_HOP_RADIUS_VOLUME = nil
@@ -8637,140 +8724,172 @@ local function destroyHopPreview()
 	genv.RYU_HUB_HOP_RADIUS_DISTANCE_GUI = nil
 end
 
--- The preview is ONLY three 3D great-circle rings (a spherical FOV/range boundary).
--- The adornment lives under PlayerGui as its rendering container, while Adornee
--- is the exact HumanoidRootPart used as the detector origin. AddPath coordinates
--- are relative to the center of that Adornee, not to the UI parent. PVAdornment
--- keeps the drawing centered on the HRP as the character walks, jumps or tweens.
--- There is no BillboardGui, character label, head orb, filled shell, or physical Part.
-local function drawHopRadiusGeometry(wireframe, radius)
-	wireframe:Clear()
-	local segments = 64
+local function ringPoint(plane, angle, radius)
+	local c = math.cos(angle) * radius
+	local sn = math.sin(angle) * radius
+	if plane == 1 then
+		return Vector3.new(c, sn, 0) -- vertical ring through local X/Y
+	elseif plane == 2 then
+		return Vector3.new(c, 0, sn) -- horizontal ring through local X/Z
+	end
+	return Vector3.new(0, c, sn) -- vertical ring through local Y/Z
+end
+
+local function updateHopRadiusGeometry(radius)
 	for plane = 1, 3 do
-		local points = table.create(segments)
-		for i = 0, segments - 1 do
-			local angle = (2 * math.pi * i) / segments
-			local c = math.cos(angle) * radius
-			local sn = math.sin(angle) * radius
-			if plane == 1 then
-				points[#points + 1] = Vector3.new(c, sn, 0) -- vertical XY ring
-			elseif plane == 2 then
-				points[#points + 1] = Vector3.new(c, 0, sn) -- horizontal XZ ring
-			else
-				points[#points + 1] = Vector3.new(0, c, sn) -- vertical YZ ring
+		local group = hopPreviewAttachments[plane]
+		if group then
+			for index, attachment in ipairs(group) do
+				if not (attachment and attachment.Parent == hopPreviewRoot) then
+					error("Nearby radius attachment lost its character root")
+				end
+				local angle = (2 * math.pi * (index - 1)) / HOP_RING_SEGMENTS
+				attachment.Position = ringPoint(plane, angle, radius)
 			end
 		end
-		wireframe:AddPath(points, true)
 	end
 end
 
 local function buildHopPreview(root)
 	destroyHopPreview()
-	if not (root and root:IsA("BasePart") and root.Parent) then return false end
+	if not (root and root:IsA("BasePart") and root:IsDescendantOf(workspace)) then return false end
+	if root ~= getHopPreviewRoot(player.Character) then return false end
 
 	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, HOP_MIN, HOP_MAX)
+	local createdFolder, createdAttachments = nil, {}
 	local ok, result = pcall(function()
-		local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:WaitForChild("PlayerGui", 10)
-		if not playerGui then error("PlayerGui is unavailable; cannot render the 3D radius adornment") end
+		local folder = Instance.new("Folder")
+		createdFolder = folder
+		folder.Name = "RYUHubHopRadiusBeamRender"
 
-		local wire = Instance.new("WireframeHandleAdornment")
-		wire.Name = "RYUHubNearbyPlayerRadiusRings"
-		wire.Adornee = root -- exact local HumanoidRootPart used as detection origin
-		wire.CFrame = CFrame.new() -- zero offset from the Adornee center
-		wire.SizeRelativeOffset = Vector3.zero
-		wire.Scale = Vector3.one
-		wire.Color3 = HOP_PREVIEW_COLOR
-		wire.Transparency = 0
-		wire.Thickness = 2.5
-		wire.AlwaysOnTop = true
-		wire.AdornCullingMode = Enum.AdornCullingMode.Never
-		wire.ZIndex = 10
-		wire.Visible = true
-		drawHopRadiusGeometry(wire, radius)
-		-- PlayerGui is only the rendering container. Adornee + zero local CFrame
-		-- place the entire 3D sphere at the character's HumanoidRootPart center.
-		wire.Parent = playerGui
-		return wire
+		local groups = {}
+		local beams = {}
+		for plane = 1, 3 do
+			local attachments = {}
+			for index = 1, HOP_RING_SEGMENTS do
+				local angle = (2 * math.pi * (index - 1)) / HOP_RING_SEGMENTS
+				local attachment = Instance.new("Attachment")
+				attachment.Name = string.format("RYUHubNearbyRadius_Attachment_%d_%d", plane, index)
+				attachment.Position = ringPoint(plane, angle, radius)
+				attachment.Parent = root -- local coordinate frame follows the HumanoidRootPart itself
+				attachments[index] = attachment
+				createdAttachments[#createdAttachments + 1] = attachment
+			end
+
+			for index = 1, HOP_RING_SEGMENTS do
+				local nextIndex = (index % HOP_RING_SEGMENTS) + 1
+				local beam = Instance.new("Beam")
+				beam.Name = string.format("RYUHubNearbyRadius_Beam_%d_%d", plane, index)
+				beam.Attachment0 = attachments[index]
+				beam.Attachment1 = attachments[nextIndex]
+				beam.Color = ColorSequence.new(HOP_PREVIEW_COLOR)
+				beam.Transparency = NumberSequence.new(0)
+				beam.Width0 = HOP_RING_WIDTH
+				beam.Width1 = HOP_RING_WIDTH
+				beam.FaceCamera = true -- only the line's thickness faces the camera; endpoints stay world-attached
+				beam.LightEmission = 1
+				beam.LightInfluence = 0
+				beam.Segments = 1
+				beam.Enabled = true
+				beam.Parent = folder
+				beams[#beams + 1] = beam
+			end
+			groups[plane] = attachments
+		end
+
+		-- Keep Beam instances in a stable Workspace container. Their endpoints are still
+		-- Attachments parented directly to the local root, so only the lines' endpoints
+		-- move with the character; the render container itself never moves.
+		folder.Parent = workspace
+		-- Roblox only renders a Beam when the Beam and both endpoints are in Workspace.
+		for _, group in ipairs(groups) do
+			for _, attachment in ipairs(group) do
+				if not attachment:IsDescendantOf(workspace) then
+					error("radius attachment is not in Workspace")
+				end
+			end
+		end
+		for _, beam in ipairs(beams) do
+			if not beam:IsDescendantOf(workspace) then error("radius Beam is not in Workspace") end
+		end
+		return { Folder = folder, Groups = groups, Beams = beams }
 	end)
 
 	if not ok or not result then
-		if result and typeof(result) == "Instance" then
-			pcall(function() result:Destroy() end)
+		if createdFolder then pcall(function() createdFolder:Destroy() end) end
+		for _, attachment in ipairs(createdAttachments) do
+			pcall(function() attachment:Destroy() end)
 		end
-		warn("[RYU] Nearby radius ring creation failed: " .. tostring(result))
+		warn("[RYU] Nearby radius Beam rings failed to attach: " .. tostring(result))
 		return false
 	end
 
-	hopPreviewVolume = result
-	hopPreviewAdornee = root
+	hopPreviewFolder = result.Folder
+	hopPreviewRoot = root
 	hopPreviewRadius = radius
-	genv.RYU_HUB_HOP_RADIUS_PREVIEW = result
+	hopPreviewAttachments = result.Groups
+	hopPreviewBeams = result.Beams
+	genv.RYU_HUB_HOP_RADIUS_PREVIEW = result.Folder
 	genv.RYU_HUB_HOP_RADIUS_SPHERE = nil
-	genv.RYU_HUB_HOP_RADIUS_VOLUME = result
+	genv.RYU_HUB_HOP_RADIUS_VOLUME = result.Folder
 	genv.RYU_HUB_HOP_RADIUS_CENTER = nil
 	genv.RYU_HUB_HOP_RADIUS_DISTANCE_GUI = nil
 	return true
 end
 
-local updateHopRadiusPreview
-local function queueHopPreviewForCharacter(char)
-	if not char or waitingPreviewCharacter == char then return end
-	waitingPreviewCharacter = char
-	task.spawn(function()
-		-- Handle injection into an existing character and delayed respawn replication.
-		local root = nil
-		local deadline = os.clock() + 20
-		repeat
-			if not isCurrent() or player.Character ~= char or not char.Parent then break end
-			root = getHopPreviewRoot(char)
-			if root and root.Parent then break end
-			task.wait(0.25)
-		until os.clock() >= deadline
-
-		local previewReady = false
-		if isCurrent() and player.Character == char and root and updateHopRadiusPreview then
-			previewReady = updateHopRadiusPreview() == true
-		end
-		if waitingPreviewCharacter == char then waitingPreviewCharacter = nil end
-		if not previewReady and isCurrent() and player.Character == char and char.Parent then
-			task.delay(2, function()
-				if isCurrent() and player.Character == char then queueHopPreviewForCharacter(char) end
-			end)
-		end
-	end)
-end
-
-updateHopRadiusPreview = function()
-	local char = player.Character
-	local root = getHopPreviewRoot(char)
-	if not root or not root.Parent then
+local function updateHopRadiusPreview()
+	local root = getHopPreviewRoot(player.Character)
+	if not root or not root:IsDescendantOf(workspace) then
 		setHopPreviewVisible(false)
-		if char then queueHopPreviewForCharacter(char) end
 		return false
 	end
 
-	if not hopPreviewVolume or not hopPreviewVolume.Parent or hopPreviewAdornee ~= root then
-		local ok, built = pcall(buildHopPreview, root)
-		if not ok or built ~= true then
-			pushLog("Nearby radius rings could not attach: " .. tostring(ok and "wireframe creation failed" or built))
-			destroyHopPreview()
+	if not hopPreviewFolder or hopPreviewFolder.Parent ~= workspace or hopPreviewRoot ~= root then
+		local built = buildHopPreview(root)
+		if not built then
+			pushLog("Nearby radius rings could not attach to the character root")
 			return false
 		end
 	end
 
 	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, HOP_MIN, HOP_MAX)
 	if radius ~= hopPreviewRadius then
-		local ok, err = pcall(drawHopRadiusGeometry, hopPreviewVolume, radius)
+		local ok, err = pcall(updateHopRadiusGeometry, radius)
 		if not ok then
-			warn("[RYU] Nearby radius ring redraw failed: " .. tostring(err))
+			warn("[RYU] Nearby radius Beam rings update failed: " .. tostring(err))
 			destroyHopPreview()
 			return false
 		end
 		hopPreviewRadius = radius
 	end
-
 	setHopPreviewVisible(true)
 	return true
+end
+
+local function queueHopPreviewForCharacter(char)
+	if not char or waitingPreviewCharacter == char then return end
+	waitingPreviewCharacter = char
+	task.spawn(function()
+		local root = nil
+		local deadline = os.clock() + 20
+		repeat
+			if not isCurrent() or player.Character ~= char or not char.Parent then break end
+			root = getHopPreviewRoot(char)
+			if root and root:IsDescendantOf(workspace) then break end
+			task.wait(0.2)
+		until os.clock() >= deadline
+
+		local ready = false
+		if isCurrent() and player.Character == char and root and updateHopRadiusPreview then
+			ready = updateHopRadiusPreview() == true
+		end
+		if waitingPreviewCharacter == char then waitingPreviewCharacter = nil end
+		if not ready and isCurrent() and player.Character == char and char.Parent then
+			task.delay(1.5, function()
+				if isCurrent() and player.Character == char then queueHopPreviewForCharacter(char) end
+			end)
+		end
+	end)
 end
 
 genv.RYU_HUB_TRACK_CONNECTION(player.CharacterAdded:Connect(function(char)
@@ -8778,8 +8897,7 @@ genv.RYU_HUB_TRACK_CONNECTION(player.CharacterAdded:Connect(function(char)
 end))
 genv.RYU_HUB_TRACK_CONNECTION(player.CharacterRemoving:Connect(function(char)
 	if not isCurrent() then return end
-	-- The adornment is parented to this character's exact root; remove it before the old model leaves.
-	if hopPreviewAdornee then destroyHopPreview() end
+	if hopPreviewRoot and hopPreviewRoot:IsDescendantOf(char) then destroyHopPreview() end
 	if waitingPreviewCharacter == char then waitingPreviewCharacter = nil end
 end))
 
@@ -8787,7 +8905,6 @@ gui.Destroying:Connect(function()
 	destroyHopPreview()
 end)
 
--- Also initialize an already-existing character; do not assume CharacterAdded will fire after injection.
 if player.Character then
 	queueHopPreviewForCharacter(player.Character)
 end
@@ -8843,8 +8960,8 @@ genv.RYU_HUB_TRACK_CONNECTION(UserInputService.InputEnded:Connect(function(input
 	if hopDragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
 		hopDragging = false
 		if CONFIG.AUTO_SAVE_ENABLED then
-			local ok, why = saveConfig(false)
-			if not ok then pushLog("Radius auto-save failed: " .. tostring(why)) end
+			local ok, why = pcall(saveConfig, true)
+			if not ok or why == false then pushLog("Radius auto-save failed: " .. tostring(why)) end
 		end
 	end
 end))
@@ -11132,10 +11249,15 @@ task.spawn(function()
 end)
 
 task.spawn(function()
+	local lastSaveWarning = 0
 	while gui.Parent and isCurrent() do
-		task.wait(5)
+		task.wait(3)
 		if CONFIG.AUTO_SAVE_ENABLED then
-			saveConfig(false)
+			local ok, why = saveConfig(false)
+			if not ok and os.clock() - lastSaveWarning >= 60 then
+				lastSaveWarning = os.clock()
+				pushLog("Auto-Save failed: " .. tostring(why))
+			end
 		end
 	end
 end)
