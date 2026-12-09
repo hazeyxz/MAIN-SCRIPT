@@ -2064,6 +2064,7 @@ local function applySelectedStat(shouldTravel)
 	end
 	equipTrainingToolForCategory(opt.Category)
 	recordGrindState(opt.Position, opt.Name, nil)
+	if saveConfig then pcall(saveConfig, true) end
 end
 
 --// Position / tool history (used by respawn return & config resume)
@@ -2393,9 +2394,13 @@ end))
 -- several executors provide file IO without exposing an isfile helper.
 local CAN_FILE = type(writefile) == "function" and type(readfile) == "function"
 local lastSavedJson = nil
+local lastSavedFingerprint = nil
 local lastSavedPosVec = nil
 local pendingResume = nil
 local CONFIG_LOAD_DIAGNOSTIC = "not checked"
+local CONFIG_LOAD_SOURCE = "none"
+local CONFIG_CACHE_KEY = "RYU_HUB_CONFIG_CACHE_" .. tostring(player.UserId)
+local CONFIG_MEMORY_ONLY_NOTICE_SHOWN = false
 
 local function getConfigFileName()
 	return string.format("%s_%d.json", CONFIG.CONFIG_FILE_BASE, player.UserId)
@@ -2452,7 +2457,9 @@ local function collectConfig()
 		pos = lastSavedPosVec -- avoid rewriting the file for tiny movements
 	end
 	return {
-		Version = 6,
+		Version = 8,
+		BuildId = "STATFARM-PERSISTENCE-RESUME-20261207-02",
+		StatFarmState = statFarmEnabled,
 		ConfigScalars = collectConfigScalars(),
 		AUTO_RESPAWN = CONFIG.AUTO_RESPAWN,
 		RETURN_ON_RESPAWN = CONFIG.RETURN_ON_RESPAWN,
@@ -2500,6 +2507,7 @@ local function collectConfig()
 		NpcFarm = npcFarmEnabled,
 		StatFarm = statFarmEnabled,
 		StatFarmEnabled = statFarmEnabled,
+		StatFarmResume = statFarmEnabled,
 		StatOption = getSelectedStatOption().Name,
 		StatSelectedOption = getSelectedStatOption().Name,
 		StatOptionIndex = selectedStatIndex,
@@ -2527,41 +2535,77 @@ local function collectConfig()
 end
 
 saveConfig = function(force)
-	if not CAN_FILE then
-		return false, "executor has no writefile/readfile"
-	end
 	local okCollect, data = pcall(collectConfig)
 	if not okCollect or type(data) ~= "table" then
 		return false, "could not collect current settings: " .. tostring(data)
 	end
+
+	-- Compare the actual settings without a timestamp so unchanged autosaves do not
+	-- rewrite the file every few seconds. A forced save always refreshes the timestamp.
+	local okFingerprint, fingerprint = pcall(function()
+		return HttpService:JSONEncode(data)
+	end)
+	if not okFingerprint then
+		return false, "could not encode config fingerprint: " .. tostring(fingerprint)
+	end
+
+	local fileName = getConfigFileName()
+	local cached = genv[CONFIG_CACHE_KEY]
+	if not force and fingerprint == lastSavedFingerprint then
+		if type(cached) == "table" and cached.UserId == player.UserId and type(cached.Json) == "string" then
+			return true, cached.Storage or "executor memory cache"
+		end
+		if CAN_FILE then
+			local okRead, existing = pcall(readfile, fileName)
+			if okRead and type(existing) == "string" and existing ~= "" then
+				return true, "disk"
+			end
+		end
+	end
+
+	data.ConfigSavedAt = os.time()
 	local okEnc, json = pcall(function() return HttpService:JSONEncode(data) end)
 	if not okEnc then
 		return false, "could not encode config: " .. tostring(json)
 	end
-	local fileName = getConfigFileName()
-	if not force and json == lastSavedJson then
-		local okRead, existing = pcall(readfile, fileName)
-		if okRead and type(existing) == "string" and existing == json then
-			return true
-		end
-	end
-	local okWrite, err = pcall(writefile, fileName, json)
-	if not okWrite then
-		return false, tostring(err)
-	end
-	-- Read-after-write verification prevents silently caching a failed/partial save.
-	local okVerify, verify = pcall(readfile, fileName)
-	if not okVerify or type(verify) ~= "string" or verify ~= json then
-		return false, "config write could not be verified; check executor file permissions"
-	end
+
+	-- Cache before disk I/O. getgenv survives script re-execution/server teleports in
+	-- many executors, so this is a fallback when file APIs are missing or fail.
+	genv[CONFIG_CACHE_KEY] = {
+		UserId = player.UserId,
+		Json = json,
+		SavedAt = data.ConfigSavedAt,
+		Storage = "executor memory cache",
+	}
 	lastSavedJson = json
+	lastSavedFingerprint = fingerprint
 	if data.LastPos then
 		lastSavedPosVec = Vector3.new(data.LastPos[1], data.LastPos[2], data.LastPos[3])
 	end
-	return true
+
+	if not CAN_FILE then
+		return true, "memory-only fallback: executor readfile/writefile is unavailable; cache survives only while this executor session remains alive"
+	end
+
+	local okWrite, err = pcall(writefile, fileName, json)
+	if not okWrite then
+		return true, "memory-only fallback: disk write failed: " .. tostring(err)
+	end
+
+	-- Read-after-write verification prevents silently caching a failed/partial save.
+	local okVerify, verify = pcall(readfile, fileName)
+	if not okVerify or type(verify) ~= "string" or verify ~= json then
+		return true, "memory-only fallback: disk write could not be verified; check executor file permissions"
+	end
+
+	genv[CONFIG_CACHE_KEY].Storage = "disk + executor memory cache"
+	return true, "disk + executor memory cache"
 end
 
 local function deleteConfig()
+	genv[CONFIG_CACHE_KEY] = nil
+	lastSavedJson = nil
+	lastSavedFingerprint = nil
 	if not CAN_FILE or type(delfile) ~= "function" then
 		return false
 	end
@@ -2573,24 +2617,54 @@ local function deleteConfig()
 end
 
 local function loadConfig()
-	if not CAN_FILE then
-		CONFIG_LOAD_DIAGNOSTIC = "executor needs readfile + writefile"
-		return false
-	end
 	local fname = getConfigFileName()
-	if not configFileExists(fname) then
-		CONFIG_LOAD_DIAGNOSTIC = "no saved config found at " .. fname
+	local raw, source, diskData = nil, nil, nil
+
+	-- Read the disk copy when file APIs are available.
+	if CAN_FILE and configFileExists(fname) then
+		local okRead, diskRaw = pcall(readfile, fname)
+		if okRead and type(diskRaw) == "string" and diskRaw ~= "" then
+			local okDiskDecode, decodedDisk = pcall(function() return HttpService:JSONDecode(diskRaw) end)
+			if okDiskDecode and type(decodedDisk) == "table" then
+				raw, source, diskData = diskRaw, "disk", decodedDisk
+			else
+				CONFIG_LOAD_DIAGNOSTIC = "disk config is not valid JSON"
+			end
+		end
+	end
+
+	-- Prefer the newest per-account executor cache when it is newer than the disk file.
+	local cache = genv[CONFIG_CACHE_KEY]
+	if type(cache) == "table" and cache.UserId == player.UserId and type(cache.Json) == "string" and cache.Json ~= "" then
+		local okCacheDecode, cachedData = pcall(function() return HttpService:JSONDecode(cache.Json) end)
+		if okCacheDecode and type(cachedData) == "table" then
+			local cachedAt = tonumber(cachedData.ConfigSavedAt) or tonumber(cache.SavedAt) or 0
+			local diskAt = diskData and (tonumber(diskData.ConfigSavedAt) or 0) or -1
+			if not raw or cachedAt >= diskAt then
+				raw, source = cache.Json, "executor memory cache"
+			end
+		end
+	end
+
+	if not raw then
+		if CAN_FILE then
+			CONFIG_LOAD_DIAGNOSTIC = CONFIG_LOAD_DIAGNOSTIC ~= "not checked" and CONFIG_LOAD_DIAGNOSTIC or ("no saved config found at " .. fname)
+		else
+			CONFIG_LOAD_DIAGNOSTIC = "no disk file APIs and no executor memory cache"
+		end
 		return false
 	end
-	local okRead, raw = pcall(readfile, fname)
-	if not okRead or type(raw) ~= "string" or raw == "" then
-		CONFIG_LOAD_DIAGNOSTIC = "saved config exists but could not be read"
-		return false
-	end
+
 	local okDec, data = pcall(function() return HttpService:JSONDecode(raw) end)
 	if not okDec or type(data) ~= "table" then
 		CONFIG_LOAD_DIAGNOSTIC = "saved config is not valid JSON"
 		return false
+	end
+	CONFIG_LOAD_SOURCE = source or "unknown"
+	lastSavedJson = raw
+	lastSavedFingerprint = nil
+	if type(data.LastPos) == "table" and tonumber(data.LastPos[1]) and tonumber(data.LastPos[2]) and tonumber(data.LastPos[3]) then
+		lastSavedPosVec = Vector3.new(data.LastPos[1], data.LastPos[2], data.LastPos[3])
 	end
 
 	local function bool(key, current)
@@ -2687,7 +2761,7 @@ local function loadConfig()
 	CONFIG.FLY_SPEED_PERCENT = num("FLY_SPEED_PERCENT", 0.3, 3, CONFIG.FLY_SPEED_PERCENT)
 	CONFIG.AUTO_HOP_COUNT_ENABLED = bool("AUTO_HOP_COUNT_ENABLED", CONFIG.AUTO_HOP_COUNT_ENABLED)
 	CONFIG.AUTO_REJOIN = bool("AUTO_REJOIN", CONFIG.AUTO_REJOIN)
-	CONFIG.HOP_IF_PLAYERS = num("HOP_IF_PLAYERS", 2, 100, CONFIG.HOP_IF_PLAYERS)
+	CONFIG.HOP_IF_PLAYERS = math.clamp(math.floor(num("HOP_IF_PLAYERS", 5, 30, CONFIG.HOP_IF_PLAYERS) / 5 + 0.5) * 5, 5, 30)
 	DT.reqPct = num("DtReqPct", 1, 100, DT.reqPct)
 	if type(data.DtEnd) == "string" and data.DtEnd ~= "" then
 		DT.endName = data.DtEnd
@@ -2756,48 +2830,59 @@ local function loadConfig()
 		lastSavedPosVec = savedPos
 	end
 
-	-- Decide what to resume after the character loads
-	local savedStatOn = data.StatFarm
-	if type(savedStatOn) ~= "boolean" then savedStatOn = data.StatFarmEnabled end
-	if CONFIG.AUTO_RESUME_ENABLED then
-		local npcOn = data.NpcFarm == true and not DT.enabled
-		local statOn = savedStatOn == true and not DT.enabled
-		if npcOn or statOn then
-			npcFarmEnabled = npcOn
-			statFarmEnabled = statOn
-			local pos, tool, label
-			if statOn then
-				local opt = getSelectedStatOption()
-				pos, label = opt.Position, opt.Name
-				if opt.Category == "FS" then
-					tool = CONFIG.FS_TOOL_NAME
-				elseif opt.Category == "PSY" then
-					tool = CONFIG.PSY_TOOL_NAME
-				else
-					tool = lastGrindToolName
-				end
+	-- Restore active farming sessions independently of the generic idle-position resume option.
+	-- A farm saved ON must stay ON after rejoin; AUTO_RESUME_ENABLED only controls returning to
+	-- the last saved position when no active farm was saved.
+	local savedStatOn = data.StatFarmState
+	if type(savedStatOn) ~= "boolean" then
+		-- Legacy configs sometimes contain mismatched aliases. If any old alias is true,
+		-- preserve the active session; new configs use StatFarmState as the exact value.
+		savedStatOn = data.StatFarm == true or data.StatFarmEnabled == true or data.StatFarmResume == true
+	end
+	-- If a stale config claims both Death Train and Stat Farming were ON, prefer the
+	-- explicitly saved Stat Farming session: enabling Stat Farming turns Death Train OFF.
+	if savedStatOn == true and DT.enabled then DT.enabled = false end
+	local statOn = savedStatOn == true
+	local npcOn = data.NpcFarm == true and not DT.enabled and not statOn
+	if statOn or npcOn then
+		npcFarmEnabled = npcOn
+		statFarmEnabled = statOn
+		local pos, tool, label
+		if statOn then
+			local opt = getSelectedStatOption()
+			pos, label = opt.Position, opt.Name
+			if opt.Category == "FS" then
+				tool = CONFIG.FS_TOOL_NAME
+			elseif opt.Category == "PSY" then
+				tool = CONFIG.PSY_TOOL_NAME
 			else
-				local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
-				pos, label = spot.Position + CONFIG.SPOT_OFFSET, spot.Name
 				tool = lastGrindToolName
 			end
-			pendingResume = { Position = pos, ToolName = tool, Label = label, Long = true }
-		elseif savedPos and CONFIG.RETURN_ON_RESPAWN and not DT.enabled then
-			pendingResume = { Position = savedPos, ToolName = lastGrindToolName, Label = lastGrindLabel or "last spot", Long = true }
+		else
+			local spot = (multiNpcState.enabled and multiNpcState.getSpot(multiNpcState.slot)) or getSelectedNpcSpot()
+			pos, label = spot.Position + CONFIG.SPOT_OFFSET, spot.Name
+			tool = lastGrindToolName
 		end
-	elseif savedStatOn == true then
-		CONFIG_LOAD_DIAGNOSTIC = "loaded selected Stat area; Stat Farm was saved ON but Resume on Rejoin is OFF"
+		pendingResume = { Position = pos, ToolName = tool, Label = label, Long = true, ResumeStatFarm = statOn, ResumeNpcFarm = npcOn }
+	elseif savedPos and CONFIG.AUTO_RESUME_ENABLED and CONFIG.RETURN_ON_RESPAWN and not DT.enabled then
+		pendingResume = { Position = savedPos, ToolName = lastGrindToolName, Label = lastGrindLabel or "last spot", Long = true }
 	end
-	CONFIG_LOAD_DIAGNOSTIC = CONFIG_LOAD_DIAGNOSTIC == "loaded selected Stat area; Stat Farm was saved ON but Resume on Rejoin is OFF" and CONFIG_LOAD_DIAGNOSTIC or ("loaded " .. fname)
+	CONFIG_LOAD_DIAGNOSTIC = "loaded " .. tostring(source or "unknown") .. ": " .. fname .. (statOn and " • Stat Farming saved ON" or " • Stat Farming saved OFF")
 	return true
 end
 
 local configLoaded = loadConfig()
 if configLoaded then
-	pushLog("Config loaded: " .. getConfigFileName())
+	pushLog("Config loaded from " .. tostring(CONFIG_LOAD_SOURCE) .. ": " .. getConfigFileName())
+	pushLog("Stat Farming saved state: " .. (statFarmEnabled and "ON -> " .. getSelectedStatOption().Name or "OFF"))
+	if CONFIG_LOAD_SOURCE == "executor memory cache" and CAN_FILE then
+		local synced, syncNote = saveConfig(true)
+		pushLog(synced and ("Memory config synced to disk: " .. tostring(syncNote)) or ("Memory config disk sync failed: " .. tostring(syncNote)))
+	end
 else
 	pushLog("Config not loaded: " .. tostring(CONFIG_LOAD_DIAGNOSTIC))
 end
+pushLog("Build ID: " .. "STATFARM-PERSISTENCE-RESUME-20261207-02")
 
 -- Save before manual resets / character replacement (Humanoid.Died is not guaranteed first).
 genv.RYU_HUB_TRACK_CONNECTION(player.CharacterRemoving:Connect(function()
@@ -2824,7 +2909,10 @@ genv.RYU_HUB_TRACK_CONNECTION(player.OnTeleport:Connect(function(state)
 	if CONFIG.AUTO_EXECUTE_ENABLED and (state == Enum.TeleportState.Started or state == Enum.TeleportState.RequestedFromServer) then
 		tryQueueAutoExecute()
 	end
-	if CONFIG.AUTO_SAVE_ENABLED then
+	-- Always snapshot active farm states before a server transfer; other settings still autosave normally.
+	if statFarmEnabled or npcFarmEnabled then
+		saveConfig(true)
+	elseif CONFIG.AUTO_SAVE_ENABLED then
 		saveConfig(false)
 	end
 end))
@@ -4385,7 +4473,12 @@ local farmPage = pages["NPC Farming"]
 saveConfigIfAuto = function(force)
 	if force == true or CONFIG.AUTO_SAVE_ENABLED then
 		local ok, why = saveConfig(force == true)
-		if not ok then pushLog("Config auto-save failed: " .. tostring(why)) end
+		if not ok then
+			pushLog("Config auto-save failed: " .. tostring(why))
+		elseif type(why) == "string" and string.find(why, "memory-only", 1, true) and not CONFIG_MEMORY_ONLY_NOTICE_SHOWN then
+			CONFIG_MEMORY_ONLY_NOTICE_SHOWN = true
+			pushLog("Config persistence warning: " .. why)
+		end
 	end
 end
 
@@ -4797,8 +4890,8 @@ makeInstance("TextLabel", {
 	Position = UDim2.fromOffset(52, 7),
 	Size = UDim2.new(1, -120, 0, 18),
 	BackgroundTransparency = 1,
-	Text = "Stat Farming [RISKY]",
-	TextColor3 = Color3.fromRGB(255, 92, 92),
+	Text = "Stat Farming",
+	TextColor3 = C.text,
 	TextSize = 13,
 	Font = Enum.Font.GothamBold,
 	TextXAlignment = Enum.TextXAlignment.Left,
@@ -4841,13 +4934,14 @@ QUEST_API.statDropdownRow, QUEST_API.setStatDropdown = makeSearchDropdownRow(
 	function(idx, opt)
 		selectedStatIndex = idx
 		statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
+		-- Save the selected area before applySelectedStat can yield during its TweenService trip.
+		if saveConfig then pcall(saveConfig, true) end
 		applySelectedStat(statFarmEnabled)
 		pushLog("Stat Target -> " .. opt.Name)
-		saveConfigIfAuto(true)
 	end
 )
 
-makeActionRow(statsPage, 6, "↗", "Stat Travel [RISKY]",
+makeActionRow(statsPage, 6, "↗", "Stat Travel",
 	"TweenService-only movement to selected training areas. No instant character teleport, flight or noclip fallback.",
 	"TWEEN ONLY", nil
 )
@@ -4875,8 +4969,8 @@ do
 		Position = UDim2.fromOffset(14, 8),
 		Size = UDim2.new(1, -28, 0, 16),
 		BackgroundTransparency = 1,
-		Text = "Stat Tween Speed [RISKY]: " .. currentSpeed() .. " studs/sec",
-		TextColor3 = Color3.fromRGB(255, 92, 92),
+		Text = "Stat Tween Speed: " .. currentSpeed() .. " studs/sec",
+		TextColor3 = C.text,
 		TextSize = 12,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
@@ -4923,8 +5017,8 @@ do
 		local alpha = (speed - MIN_SPEED) / SPAN
 		fill.Size = UDim2.new(alpha, 0, 1, 0)
 		knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-		label.Text = "Stat Tween Speed [RISKY]: " .. speed .. " studs/sec"
-		label.TextColor3 = Color3.fromRGB(255, 92, 92)
+		label.Text = "Stat Tween Speed: " .. speed .. " studs/sec"
+		label.TextColor3 = C.text
 		if not silent and QUEST_API.syncTweenSpeed then QUEST_API.syncTweenSpeed(speed, setSpeed) end
 	end
 	table.insert(QUEST_API.tweenSpeedSetters, setSpeed)
@@ -4955,7 +5049,7 @@ do
 end
 
 do
-	local _, recordBtn = makeActionRow(statsPage, 7, "⏺", "Record Door Path [RISKY]",
+	local _, recordBtn = makeActionRow(statsPage, 7, "⏺", "Record Door Path",
 		"For 1B BT, 100B BT or 10T BT: turn Auto Farm Stats OFF, select the area, press Record, walk through the door, then press Stop. Replays use TweenService waypoints only.",
 		"Record", nil)
 	recordBtn.MouseButton1Click:Connect(function()
@@ -4966,7 +5060,7 @@ do
 	end)
 end
 
-local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed [RISKY]",
+local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed",
 	"Farms Movement Speed while idle.",
 	CONFIG.AUTO_FARM_MS,
 	function(val)
@@ -4977,7 +5071,7 @@ local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed
 )
 farmToggleSetters.FARM_MS = setFarmMS
 
-local _, setFarmJF = makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force [RISKY]",
+local _, setFarmJF = makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force",
 	"Farms Jump Force while idle.",
 	CONFIG.AUTO_FARM_JF,
 	function(val)
@@ -5442,12 +5536,18 @@ QUEST_API.setStatFarm = function(on)
 	statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
 	pushLog("Auto Farm Stats: " .. (statFarmEnabled and "ON" or "OFF"))
 	QUEST_API.statReady = false
+	-- Persist the user's chosen state immediately, before the travel tween yields.
+	local saved, saveNote = saveConfig(true)
+	if not saved then
+		pushLog("Stat Farming save FAILED: " .. tostring(saveNote))
+	elseif type(saveNote) == "string" and string.find(saveNote, "memory-only", 1, true) then
+		pushLog("Stat Farming cached for this executor session only: " .. saveNote)
+	end
 	if statFarmEnabled then
 		applySelectedStat(true)
 	elseif not npcFarmEnabled then
 		TRAVEL.cancel()
 	end
-	saveConfigIfAuto(true)
 end
 
 -- used by Auto Sath Quest: select a stat spot by index (and tween/equip if farming)
@@ -5457,12 +5557,13 @@ QUEST_API.selectStat = function(idx)
 	selectedStatIndex = idx
 	if QUEST_API.setStatDropdown then pcall(QUEST_API.setStatDropdown, idx) end
 	statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
+	-- Save selection before a possible yielding tween.
+	if saveConfig then pcall(saveConfig, true) end
 	applySelectedStat(statFarmEnabled)
 	pushLog("Stat Target -> " .. opt.Name)
-	saveConfigIfAuto(true)
 end
 
-local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area [RISKY]",
+local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area",
 	"While Auto Farm Stats is ON, moves you to a better area of the same stat once you reach it.",
 	CONFIG.AUTO_BEST_AREA,
 	function(val)
@@ -6003,7 +6104,7 @@ do
 		{ Title = "Estimators",     Order = 40, Orders = { [7] = true, [8] = true, [9] = true } },
 	}
 	-- these rows stay on top, outside the sections
-	local KEEP = { ["Stat Travel [RISKY]"] = 1, ["Auto Best Area [RISKY]"] = 2 }
+	local KEEP = { ["Stat Travel"] = 1, ["Auto Best Area"] = 2 }
 
 	local function hasText(row, txt)
 		for _, d in ipairs(row:GetDescendants()) do
@@ -7887,7 +7988,7 @@ local WIKI_SECTIONS = {
 	}},
 	{ Key = "RYU Hub", Icon = "🐉", Title = "RYU Hub Reference", Description = "How the hub's tools relate to the game guide.", Url = WIKI_BASE, Items = {
 		{ "Location", "Use the Location page for configured stat and NPC farming spots." },
-		{ "Auto Farm Stats [RISKY]", "Contains the hub's stat and token estimators and supported training controls." },
+		{ "Auto Farm Stats", "Contains the hub's stat and token estimators and supported training controls." },
 		{ "Auto Farm NPC [RISKY]", "Contains the hub's configured NPC targets and farming options." },
 		{ "Stop All", "Stops the hub's supported farming automation. Use it before changing farming setups." },
 		{ "Logs", "Review recent hub actions and diagnostics when troubleshooting." },
@@ -9056,7 +9157,7 @@ local hopEnabledRow = makeToggleRow(
 	-1,
 	"H",
 	"Auto Hop [SERVER TRANSFER]",
-	"Uses Roblox TeleportService to switch servers when a non-friend root enters the selected 3D sphere: 3D center-to-center distance <= radius. Checks every 0.5s with a 20s hop cooldown; friends can be ignored.",
+	"Checks living players every 0.5s using 3D HumanoidRootPart distance. Hops to another public server when a non-friend is within the selected radius; 20s cooldown.",
 	CONFIG.AUTO_HOP_ENABLED,
 	function(value)
 		CONFIG.AUTO_HOP_ENABLED = value
@@ -9075,37 +9176,60 @@ do
 	local RECENT_FILE = "RYU_Hub_recent_servers.json"
 	local function loadRecent()
 		local out = {}
-		if CAN_FILE then
-			local okE, exists = pcall(isfile, RECENT_FILE)
-			if okE and exists then
-				local okR, raw = pcall(readfile, RECENT_FILE)
+		-- Use the same optional-isfile fallback as the main config system. Some executors
+		-- expose readfile/writefile but not isfile; the old code silently ignored history.
+		if CAN_FILE and configFileExists(RECENT_FILE) then
+			local okR, raw = pcall(readfile, RECENT_FILE)
+			if okR and type(raw) == "string" and raw ~= "" then
 				local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
-				if okR and okD and type(data) == "table" then
+				if okD and type(data) == "table" then
+					local now = os.time()
 					for id, at in pairs(data) do
-						if type(at) == "number" and (os.time() - at) < 3600 then out[id] = at end
+						if type(id) == "string" and type(at) == "number" and at <= now and (now - at) < 3600 then
+							out[id] = at
+						end
 					end
 				end
 			end
 		end
-		out[game.JobId] = os.time()
+		local currentJob = tostring(game.JobId or "")
+		if currentJob ~= "" then out[currentJob] = os.time() end
 		return out
 	end
 	local function saveRecent()
-		if not CAN_FILE then return end
-		pcall(function() writefile(RECENT_FILE, HttpService:JSONEncode(loadRecent())) end)
+		if not CAN_FILE then return false end
+		local ok, encoded = pcall(function() return HttpService:JSONEncode(loadRecent()) end)
+		if not ok or type(encoded) ~= "string" then return false end
+		local okWrite = pcall(writefile, RECENT_FILE, encoded)
+		if not okWrite then return false end
+		local okRead, verify = pcall(readfile, RECENT_FILE)
+		return okRead and type(verify) == "string" and verify == encoded
 	end
 
 	local function isFriend(other)
 		if not CONFIG.AUTO_HOP_IGNORE_FRIENDS then return false end
-		local cached = friendCache[other.UserId]
-		if cached ~= nil then return cached end
-		local ok, result = pcall(function() return player:IsFriendsWith(other.UserId) end)
-		local value = ok and result == true
-		if ok then friendCache[other.UserId] = value end
-		return value
+		local userId = other and other.UserId
+		if not userId then return true end
+		local now = os.clock()
+		local cached = friendCache[userId]
+		if cached and cached.ExpiresAt and now < cached.ExpiresAt then
+			return cached.Value == true
+		end
+		local ok, result = pcall(function() return player:IsFriendsWith(userId) end)
+		if ok and type(result) == "boolean" then
+			friendCache[userId] = { Value = result, ExpiresAt = now + 60 }
+			return result
+		end
+		-- Fail closed: when the friend lookup is unavailable, do not hop on an
+		-- unknown player. Cache that uncertainty briefly to avoid spamming the API.
+		friendCache[userId] = { Value = true, ExpiresAt = now + 10 }
+		return true
 	end
 
 	local function getPos(char)
+		if not char then return nil end
+		local hum = char:FindFirstChildOfClass("Humanoid")
+		if not hum or hum.Health <= 0 then return nil end
 		local root = getNearbyPlayerRoot(char)
 		return root and root.Position or nil
 	end
@@ -9129,72 +9253,200 @@ do
 		return nil
 	end
 
-	-- picks another public server of this game (fewest players first); returns its JobId or nil
-	local function pickOtherServer()
-		local httpGet = (type(game.HttpGet) == "function") and function(url) return game:HttpGet(url) end
-			or (type(request) == "function" and function(url)
-				local r = request({ Url = url, Method = "GET" })
-				return r and r.Body
-			end) or (type(http_request) == "function" and function(url)
-				local r = http_request({ Url = url, Method = "GET" })
-				return r and r.Body
-			end) or nil
-		if not httpGet then return nil end
+	-- Fetch a public server page using whichever HTTP function the executor exposes.
+	-- game:HttpGet is preferred; request-library variants cover common executor builds.
+	local function isValidServerListBody(body)
+		if type(body) ~= "string" or body == "" then return false end
+		local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
+		return ok and type(decoded) == "table" and type(decoded.data) == "table"
+	end
 
-		local url = string.format("https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true", game.PlaceId)
-		local ok, body = pcall(httpGet, url)
-		if not ok or type(body) ~= "string" then return nil end
-		local okDec, data = pcall(function() return HttpService:JSONDecode(body) end)
-		if not okDec or type(data) ~= "table" or type(data.data) ~= "table" then return nil end
+	local function getHttpBody(url)
+		local lastError = "no HTTP request function available"
+		if type(game.HttpGet) == "function" then
+			local ok, body = pcall(function() return game:HttpGet(url) end)
+			if ok and isValidServerListBody(body) then return body end
+			lastError = ok and "game:HttpGet returned empty or invalid server-list JSON" or tostring(body)
+		end
 
-		-- servers visited in the last hour are skipped, so a hop never lands you back where you just were
-		local recent = loadRecent()
-		local fresh, any = {}, {}
-		for _, srv in ipairs(data.data) do
-			if srv.id and srv.id ~= game.JobId and (srv.playing or 0) < (srv.maxPlayers or 0) then
-				table.insert(any, srv.id)
-				if not recent[srv.id] then table.insert(fresh, srv.id) end
+		local requesters = {}
+		local seen = {}
+		local function add(fn, label)
+			if type(fn) == "function" and not seen[fn] then
+				seen[fn] = true
+				requesters[#requesters + 1] = { Fn = fn, Label = label }
 			end
 		end
-		local candidates = (#fresh > 0) and fresh or any
-		if #candidates == 0 then return nil end
-		return candidates[math.random(1, #candidates)]
+		add(request, "request")
+		add(http_request, "http_request")
+		if type(syn) == "table" then add(syn.request, "syn.request") end
+		if type(http) == "table" then add(http.request, "http.request") end
+		if type(fluxus) == "table" then add(fluxus.request, "fluxus.request") end
+
+		for _, entry in ipairs(requesters) do
+			local ok, response = pcall(entry.Fn, {
+				Url = url,
+				Method = "GET",
+				Headers = { ["Accept"] = "application/json" },
+			})
+			if ok then
+				if type(response) == "string" and isValidServerListBody(response) then return response end
+				if type(response) == "table" then
+					local status = tonumber(response.StatusCode or response.Status or response.status_code)
+					local body = response.Body or response.body
+					local accepted = (status == nil or (status >= 200 and status < 300)) and response.Success ~= false
+					if accepted and isValidServerListBody(body) then return body end
+					lastError = entry.Label .. " returned HTTP " .. tostring(status or "unknown") .. " or invalid JSON"
+				else
+					lastError = entry.Label .. " returned an invalid response"
+				end
+			else
+				lastError = entry.Label .. " failed: " .. tostring(response)
+			end
+		end
+		return nil, lastError
+	end
+
+	-- Server API pages are ordered by player count ascending. Search up to three pages;
+	-- prefer a fresh server on the first page that has one, then fall back to a recent
+	-- server only when every scanned public candidate has already been visited.
+	local function pickOtherServer()
+		local baseUrl = string.format(
+			"https://games.roblox.com/v1/games/%d/servers/Public?sortOrder=Asc&limit=100&excludeFullGames=true",
+			game.PlaceId
+		)
+		local recent = loadRecent()
+		local currentJob = tostring(game.JobId or "")
+		local fallbackRecent = nil
+		local seenServers = {}
+		local cursor = nil
+		local lastError = nil
+
+		for page = 1, 3 do
+			local url = baseUrl
+			if cursor and cursor ~= "" then
+				local okEncode, encoded = pcall(function() return HttpService:UrlEncode(cursor) end)
+				if okEncode and type(encoded) == "string" then
+					url = url .. "&cursor=" .. encoded
+				else
+					lastError = "could not encode server-list page cursor"
+					break
+				end
+			end
+
+			local body, fetchError = getHttpBody(url)
+			if not body then lastError = fetchError or "server-list request failed"; break end
+			local okDec, data = pcall(function() return HttpService:JSONDecode(body) end)
+			if not okDec or type(data) ~= "table" or type(data.data) ~= "table" then
+				lastError = "server-list response was not valid JSON"
+				break
+			end
+
+			local fresh, any = {}, {}
+			for _, srv in ipairs(data.data) do
+				local id = type(srv.id) == "string" and srv.id or nil
+				local playing = tonumber(srv.playing) or 0
+				local maxPlayers = tonumber(srv.maxPlayers) or 0
+				if id and id ~= "" and id ~= currentJob and not seenServers[id] and maxPlayers > 0 and playing < maxPlayers then
+					seenServers[id] = true
+					any[#any + 1] = id
+					if not recent[id] then fresh[#fresh + 1] = id end
+				end
+			end
+
+			if #fresh > 0 then return fresh[math.random(1, #fresh)], "fresh" end
+			if not fallbackRecent and #any > 0 then fallbackRecent = any end
+
+			cursor = data.nextPageCursor
+			if type(cursor) ~= "string" or cursor == "" then break end
+		end
+
+		if fallbackRecent and #fallbackRecent > 0 then
+			return fallbackRecent[math.random(1, #fallbackRecent)], "recent-fallback"
+		end
+		return nil, lastError or "no eligible public servers were returned"
+	end
+
+	local hopAttemptSerial = 0
+	local hopOriginJobId = nil
+
+	local function finishHopFailure(reason, retryAfterSeconds, expectedSerial)
+		if not hopping then return false end
+		if expectedSerial and expectedSerial ~= hopAttemptSerial then return false end
+		hopping = false
+		hopOriginJobId = nil
+		local retryAfter = math.clamp(tonumber(retryAfterSeconds) or 10, 0, 20)
+		lastHopAt = os.clock() - (20 - retryAfter)
+		if reason and reason ~= "" then pushLog("Auto Hop: " .. tostring(reason)) end
+		return true
 	end
 
 	local function doHop(reason)
+		if not isCurrent() or hopping then return false end
 		hopping = true
+		hopAttemptSerial += 1
+		local thisAttempt = hopAttemptSerial
+		hopOriginJobId = tostring(game.JobId or "")
+		local originJobId = hopOriginJobId
 		lastHopAt = os.clock()
-		pushLog("Auto Hop: " .. reason .. " -> switching server")
+		pushLog("Auto Hop: " .. tostring(reason) .. " -> selecting another public server")
 
-		if CONFIG.AUTO_SAVE_ENABLED then pcall(saveConfig, true) end
+		if CONFIG.AUTO_SAVE_ENABLED then
+			local okSave, saved, why = pcall(saveConfig, true)
+			if not okSave or saved == false then
+				pushLog("Auto Hop: config save failed before transfer: " .. tostring(why or saved))
+			end
+		end
 		if CONFIG.AUTO_EXECUTE_ENABLED then pcall(tryQueueAutoExecute) end
-		saveRecent()
+		if not saveRecent() and CAN_FILE then pushLog("Auto Hop: recent-server history could not be saved") end
 
-		local jobId = pickOtherServer()
-		local ok, err
+		local pickOk, jobId, selectionNote = pcall(pickOtherServer)
+		if not pickOk then
+			pushLog("Auto Hop: server-list lookup error: " .. tostring(jobId))
+			jobId, selectionNote = nil, "lookup-error"
+		end
+
+		local callOk, callErr
 		if jobId then
-			ok, err = pcall(function()
+			pushLog("Auto Hop: selected a different public server" .. (selectionNote == "recent-fallback" and " (recent-server fallback)" or ""))
+			callOk, callErr = pcall(function()
 				TeleportService:TeleportToPlaceInstance(game.PlaceId, jobId, player)
 			end)
 		else
-			pushLog("Auto Hop: server list unavailable, using normal teleport")
-			ok, err = pcall(function()
+			pushLog("Auto Hop: no server ID available (" .. tostring(selectionNote or "unknown reason") .. "); asking Roblox matchmaking for this place")
+			callOk, callErr = pcall(function()
 				TeleportService:Teleport(game.PlaceId, player)
 			end)
 		end
-		if not ok then
-			pushLog("Auto Hop failed: " .. tostring(err))
+
+		if not callOk then
+			finishHopFailure("transfer request failed: " .. tostring(callErr), 10, thisAttempt)
+			return false
 		end
 
-		-- if the teleport never happens, allow another attempt after a cooldown
-		task.delay(15, function() hopping = false end)
+		-- Do not clear the latch after an arbitrary 15 seconds: an accepted transfer can
+		-- still be pending. Wait for TeleportInitFailed/OnTeleport(Failed), with a 45s
+		-- watchdog only if we remain in the original server and no result is reported.
+		task.delay(45, function()
+			if isCurrent() and hopping and thisAttempt == hopAttemptSerial
+				and tostring(game.JobId or "") == originJobId then
+				finishHopFailure("no transfer confirmation after 45 seconds; retry is available", 10, thisAttempt)
+			end
+		end)
+		return true
 	end
 
-	genv.RYU_HUB_TRACK_CONNECTION(TeleportService.TeleportInitFailed:Connect(function(_, result, msg)
-		if isCurrent() and hopping then
-			pushLog("Auto Hop teleport failed: " .. tostring(msg or result))
-			hopping = false
-			lastHopAt = os.clock() - 10 -- retry in ~10s
+	genv.RYU_HUB_TRACK_CONNECTION(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, msg, placeId)
+		if not isCurrent() or failedPlayer ~= player or not hopping then return end
+		if placeId and placeId ~= game.PlaceId then return end
+		finishHopFailure("teleport failed: " .. tostring(msg or result), 10, hopAttemptSerial)
+	end))
+
+	genv.RYU_HUB_TRACK_CONNECTION(player.OnTeleport:Connect(function(state, placeId)
+		if not isCurrent() or not hopping then return end
+		if placeId and placeId ~= game.PlaceId then return end
+		if state == Enum.TeleportState.Failed then
+			finishHopFailure("teleport state failed" .. (placeId and (" (place " .. tostring(placeId) .. ")") or ""), 10, hopAttemptSerial)
 		end
 	end))
 
@@ -9235,6 +9487,7 @@ do
 	)
 
 	do
+		CONFIG.HOP_IF_PLAYERS = math.clamp(math.floor((tonumber(CONFIG.HOP_IF_PLAYERS) or 25) / 5 + 0.5) * 5, 5, 30)
 		local HOP_NUMS = {}
 		for n = 5, 30, 5 do table.insert(HOP_NUMS, { Name = tostring(n), N = n }) end
 		local startIdx = 1
@@ -9255,7 +9508,7 @@ do
 	end
 
 	makeActionRow(settingsPage, 22, "🚀", "Hop Now [SERVER TRANSFER]",
-		"Joins another Roblox server (skips servers you were in during the last hour). This is a server transfer, not in-world character movement.",
+		"Selects a different public server where available; avoids recently visited servers for one hour. Uses matchmaking fallback if the public server list cannot be read.",
 		"Hop",
 		function()
 			if hopping then return end
@@ -9274,7 +9527,7 @@ do
 
 		local function requestRejoin(reason)
 			if not isCurrent() or not CONFIG.AUTO_REJOIN then return end
-			-- Don't fight an intentional server hop. The hop handler clears its latch on failure.
+			-- Don't compete with an intentional hop; the hop state owns its own failure handling.
 			if hopping then return end
 			retryReason = tostring(reason or "connection lost")
 			retryRequested = true
@@ -9288,21 +9541,43 @@ do
 					else
 						retryRequested = false
 						attempt += 1
+						local originJobId = tostring(game.JobId or "")
 						if CONFIG.AUTO_EXECUTE_ENABLED then pcall(tryQueueAutoExecute) end
 						pushLog("Auto Rejoin: attempt " .. tostring(attempt) .. " (" .. retryReason .. ")")
 						local ok, err = pcall(function()
 							TeleportService:Teleport(game.PlaceId, player)
 						end)
 						if not ok then
+							retryRequested = true
+							retryReason = "request error: " .. tostring(err)
 							pushLog("Auto Rejoin request failed: " .. tostring(err))
+						else
+							-- A successful API call is not proof that the client has transferred.
+							-- Wait for a real failure event or a generous timeout before retrying.
+							local elapsed = 0
+							while elapsed < 45 and isCurrent() and CONFIG.AUTO_REJOIN
+								and not retryRequested and not hopping
+								and tostring(game.JobId or "") == originJobId do
+								task.wait(1)
+								elapsed += 1
+							end
+							if not retryRequested and not hopping and isCurrent() and CONFIG.AUTO_REJOIN
+								and tostring(game.JobId or "") == originJobId and elapsed >= 45 then
+								retryRequested = true
+								retryReason = "no teleport result after 45 seconds"
+								pushLog("Auto Rejoin: transfer timed out; will retry")
+							end
 						end
-						-- A successful call only means the request was accepted, not that the
-						-- teleport completed. Keep retrying unless the client actually leaves.
-						local delaySeconds = retryDelays[math.min(attempt, #retryDelays)]
-						local elapsed = 0
-						while elapsed < delaySeconds and isCurrent() and CONFIG.AUTO_REJOIN and not retryRequested do
-							task.wait(1)
-							elapsed += 1
+						if tostring(game.JobId or "") ~= originJobId then
+							break -- the server changed; do not issue another rejoin from the old worker
+						end
+						if retryRequested then
+							local delaySeconds = retryDelays[math.min(attempt, #retryDelays)]
+							local waited = 0
+							while waited < delaySeconds and isCurrent() and CONFIG.AUTO_REJOIN and not hopping do
+								task.wait(1)
+								waited += 1
+							end
 						end
 					end
 				end
@@ -9312,8 +9587,9 @@ do
 
 		-- Roblox reports asynchronous teleport failures here, even when Teleport() itself
 		-- returned successfully. Filter to this LocalPlayer to avoid unrelated events.
-		genv.RYU_HUB_TRACK_CONNECTION(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, message)
-			if isCurrent() and failedPlayer == player and CONFIG.AUTO_REJOIN then
+		genv.RYU_HUB_TRACK_CONNECTION(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, message, failedPlaceId)
+			if isCurrent() and failedPlayer == player and CONFIG.AUTO_REJOIN
+				and (not failedPlaceId or failedPlaceId == game.PlaceId) then
 				requestRejoin("teleport init failed: " .. tostring(message or result))
 			end
 		end))
@@ -9888,7 +10164,7 @@ makeActionRow(
 		if setAutoSaveToggle then setAutoSaveToggle(true, true) end
 		local ok, why = saveConfig(true)
 		if ok then
-			pushLog("Config saved: " .. getConfigFileName() .. " (Auto-Save ON)")
+			pushLog("Config saved: " .. getConfigFileName() .. " (" .. tostring(why) .. ")")
 		else
 			pushLog("Save Config failed: " .. tostring(why))
 		end
@@ -9914,8 +10190,8 @@ makeToggleRow(
 	settingsPage,
 	-3,
 	"RS",
-	"Resume on Rejoin [CAUTION]",
-	"After joining, restores saved farms and uses the shared TweenService movement helper. Any resumed gameplay automation keeps its own risk level.",
+	"Resume Last Position on Rejoin [CAUTION]",
+	"Returns to the last saved position when no farm was saved ON. Stat Farming or NPC Farming saved ON resumes automatically.",
 	CONFIG.AUTO_RESUME_ENABLED,
 	function(val)
 		CONFIG.AUTO_RESUME_ENABLED = val
@@ -9938,6 +10214,22 @@ makeActionRow(
 		pushLog(deleteConfig() and "Saved config deleted" or "Could not delete config (executor lacks delfile)")
 	end
 )
+end
+
+--// Remove the legacy risk label from the main Stat Farming control only.
+--// Separate modules such as Death Training keep their own warning labels.
+do
+	local statPage = pages["Stat Farming"]
+	if statPage then
+		for _, item in ipairs(statPage:GetDescendants()) do
+			if item:IsA("TextLabel") or item:IsA("TextButton") then
+				if item.Text == "Stat Farming [RISKY]" or item.Text == "Stat Farming" then
+					item.Text = "Stat Farming"
+					item.TextColor3 = C.text
+				end
+			end
+		end
+	end
 end
 
 --// Optimized Living NPC Cache & Auto Bring Helpers
@@ -11326,6 +11618,9 @@ task.spawn(function()
 			if not ok and os.clock() - lastSaveWarning >= 60 then
 				lastSaveWarning = os.clock()
 				pushLog("Auto-Save failed: " .. tostring(why))
+			elseif ok and type(why) == "string" and string.find(why, "memory-only", 1, true) and not CONFIG_MEMORY_ONLY_NOTICE_SHOWN then
+				CONFIG_MEMORY_ONLY_NOTICE_SHOWN = true
+				pushLog("Config persistence warning: " .. why)
 			end
 		end
 	end
@@ -11367,8 +11662,25 @@ if pendingResume then
 	pendingResume = nil
 	task.spawn(function()
 		if not game:IsLoaded() then game.Loaded:Wait() end
-		if not player.Character then player.CharacterAdded:Wait() end
+		local char = player.Character or player.CharacterAdded:Wait()
+		local hum = char and char:FindFirstChildOfClass("Humanoid")
+		if hum and hum.Health <= 0 then
+			char = player.CharacterAdded:Wait()
+		end
+		-- Reassert active-farm state through the same setters used by the UI. This updates
+		-- the visible button, internal flags, worker readiness and TweenService trip together.
 		pushLog("Resuming last session -> " .. tostring(info.Label))
-		returnToSpot(info)
+		if info.ResumeStatFarm and QUEST_API.setStatFarm then
+			QUEST_API.setStatFarm(true)
+			pushLog("Stat Farming restore confirmed ON -> " .. getSelectedStatOption().Name)
+		elseif info.ResumeNpcFarm and QUEST_API.setNpcFarm then
+			QUEST_API.setNpcFarm(true)
+		else
+			returnToSpot(info)
+		end
+		-- Re-save the confirmed ON state after the resume setter has started.
+		task.delay(2, function()
+			if isCurrent() then saveConfig(true) end
+		end)
 	end)
 end
