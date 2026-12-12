@@ -1,4 +1,13 @@
 --// =====================================================================
+--// GitHub source deployment note
+--// Upload this entire file as the contents of the GitHub file: MAIN-SCRIPT/SPTS
+--// After committing it, run the separate launcher command from your executor:
+--// loadstring(game:HttpGet("https://raw.githubusercontent.com/hazeyxz/MAIN-SCRIPT/refs/heads/main/SPTS"))()
+--// The script queues this same GitHub source with queue_on_teleport before its own teleports.
+--// Your executor must support queue_on_teleport (or a recognized alias).
+--// Do NOT execute the loader from inside this source file; that would recurse.
+--// =====================================================================
+--// =====================================================================
 --// RYU Hub - Nearby Player / Auto Hop / Auto Rejoin / Auto Invisibility
 --// Standalone minimal build using the ORIGINAL RYU Hub red/black UI style.
 --// Only these features are included. No farming, weights, quests, shops, or BT recovery.
@@ -180,6 +189,55 @@ local gui = make("ScreenGui", {Name = "RYUHubUI", ResetOnSpawn = false, IgnoreGu
 genv.RYU_NEARBY_GUI = gui
 local function pushLog(message)
     if statusLog and statusLog.Parent then statusLog.Text = tostring(message) end
+end
+
+-- Queue this GitHub source to execute again after the NEXT teleport.
+-- This depends on the executor exposing a queue-on-teleport function.
+local AUTO_EXECUTE_URL = "https://raw.githubusercontent.com/hazeyxz/MAIN-SCRIPT/refs/heads/main/SPTS"
+local function queueAutoExecute(reason)
+    local queueFunction = nil
+
+    if type(queue_on_teleport) == "function" then
+        queueFunction = queue_on_teleport
+    elseif type(queueonteleport) == "function" then
+        queueFunction = queueonteleport
+    elseif type(genv.queue_on_teleport) == "function" then
+        queueFunction = genv.queue_on_teleport
+    elseif type(genv.queueonteleport) == "function" then
+        queueFunction = genv.queueonteleport
+    elseif type(syn) == "table" and type(syn.queue_on_teleport) == "function" then
+        queueFunction = function(code) return syn.queue_on_teleport(code) end
+    end
+
+    if not queueFunction then
+        pushLog("Auto-execute unavailable: this executor has no queue-on-teleport support.")
+        return false
+    end
+
+    local queuedSource = string.format([[
+        local sourceUrl = %q
+        local okDownload, source = pcall(function()
+            return game:HttpGet(sourceUrl)
+        end)
+        if okDownload and type(source) == "string" and source ~= "" then
+            local loader = loadstring
+            if type(loader) == "function" then
+                local chunk = loader(source)
+                if type(chunk) == "function" then
+                    pcall(chunk)
+                end
+            end
+        end
+    ]], AUTO_EXECUTE_URL)
+
+    local okQueue, queueResult, queueError = pcall(queueFunction, queuedSource)
+    if not okQueue or queueResult == false then
+        pushLog("Auto-execute queue failed: " .. tostring(okQueue and queueError or queueResult))
+        return false
+    end
+
+    pushLog("Auto-execute queued for next teleport" .. (reason and (" (" .. tostring(reason) .. ")") or "") .. ".")
+    return true
 end
 
 local win = make("Frame", {
@@ -832,7 +890,7 @@ end)
 
 local safetyCard = makeCard(3, "REJOIN & INVISIBILITY", 154)
 local setAutoRejoin
-setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joining this experience after disconnect screens or failed transfers.", CONFIG.AUTO_REJOIN, function(value)
+setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joining and queues this script to reload after teleport (executor support required).", CONFIG.AUTO_REJOIN, function(value)
     CONFIG.AUTO_REJOIN = value
     saveConfig()
 end)
@@ -940,6 +998,7 @@ local function doHop(reason)
     task.spawn(function()
         local okPick, serverId = pcall(pickOtherServer)
         if not isCurrent() or not Hop.Busy or serial ~= Hop.Serial then return end
+        queueAutoExecute("nearby server hop")
         local okTeleport, err
         if okPick and serverId then
             Hop.Recent[serverId] = os.time()
@@ -980,6 +1039,7 @@ requestRejoin = function(reason)
                 attempt += 1
                 local originJob = tostring(game.JobId or "")
                 pushLog("Auto Rejoin attempt " .. tostring(attempt) .. ": " .. Rejoin.Reason)
+                queueAutoExecute("auto rejoin")
                 local okTeleport, err = pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
                 if not okTeleport then
                     Rejoin.Requested = true
