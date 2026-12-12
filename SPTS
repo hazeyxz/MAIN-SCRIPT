@@ -8,7 +8,7 @@
 --// Do NOT execute the loader from inside this source file; that would recurse.
 --// =====================================================================
 --// =====================================================================
---// RYU Hub - Nearby Player / Auto Hop / Auto Rejoin / Auto Invisibility
+--// RYU Hub - Nearby Player / Auto Hop / Auto Rejoin / Return Position / Auto Invisibility
 --// Standalone minimal build using the ORIGINAL RYU Hub red/black UI style.
 --// Only these features are included. No farming, weights, quests, shops, or BT recovery.
 --// The radius visualization uses cyan Beam rings on a separate local carrier that follows the character.
@@ -26,6 +26,27 @@ local statusLog, Invis, startInvisibleWorker, setESPEnabled
 
 -- Single-instance cleanup: remove old UI, previews, and tracked connections.
 local genv = (type(getgenv) == "function" and getgenv()) or _G
+
+-- A one-time position snapshot may be carried by the executor's teleport queue.
+-- Consume it immediately so it cannot accidentally be reused on a later transfer.
+local pendingReturnPosition = nil
+local queuedPosition = genv.RYU_NEARBY_PENDING_RETURN_POSITION
+genv.RYU_NEARBY_PENDING_RETURN_POSITION = nil
+if type(queuedPosition) == "table" and queuedPosition.Enabled == true
+    and tonumber(queuedPosition.PlaceId) == game.PlaceId then
+    local x, y, z = tonumber(queuedPosition.X), tonumber(queuedPosition.Y), tonumber(queuedPosition.Z)
+    local capturedAt = tonumber(queuedPosition.CapturedAt)
+    local now = os.time()
+    local function finiteNumber(value)
+        return value ~= nil and value == value and value > -math.huge and value < math.huge
+    end
+    if finiteNumber(x) and finiteNumber(y) and finiteNumber(z)
+        and capturedAt and capturedAt <= now + 5 and (now - capturedAt) <= 240 then
+        pendingReturnPosition = Vector3.new(x, y, z)
+    end
+end
+local ReturnState = {Restoring = pendingReturnPosition ~= nil, Tween = nil, Cancelled = false}
+
 if type(genv.RYU_NEARBY_CONNECTIONS) == "table" then
     for _, connection in ipairs(genv.RYU_NEARBY_CONNECTIONS) do
         pcall(function() connection:Disconnect() end)
@@ -137,6 +158,7 @@ local CONFIG = {
     AUTO_HOP_RADIUS = 120,
     AUTO_HOP_IGNORE_FRIENDS = true,
     AUTO_REJOIN = false,
+    AUTO_RETURN_POSITION = false, -- return after a server transfer only when the path and destination are clear
     AUTO_INVISIBLE = true,
     ESP_ENABLED = false,
 }
@@ -161,6 +183,7 @@ local function loadConfig()
     if type(data.AUTO_HOP_ENABLED) == "boolean" then CONFIG.AUTO_HOP_ENABLED = data.AUTO_HOP_ENABLED end
     if type(data.AUTO_HOP_IGNORE_FRIENDS) == "boolean" then CONFIG.AUTO_HOP_IGNORE_FRIENDS = data.AUTO_HOP_IGNORE_FRIENDS end
     if type(data.AUTO_REJOIN) == "boolean" then CONFIG.AUTO_REJOIN = data.AUTO_REJOIN end
+    if type(data.AUTO_RETURN_POSITION) == "boolean" then CONFIG.AUTO_RETURN_POSITION = data.AUTO_RETURN_POSITION end
     if type(data.AUTO_INVISIBLE) == "boolean" then CONFIG.AUTO_INVISIBLE = data.AUTO_INVISIBLE end
     -- Player ESP deliberately does not restore from disk; it must be enabled manually each run.
     local radius = tonumber(data.AUTO_HOP_RADIUS)
@@ -191,52 +214,130 @@ local function pushLog(message)
     if statusLog and statusLog.Parent then statusLog.Text = tostring(message) end
 end
 
--- Queue this GitHub source to execute again after the NEXT teleport.
--- This depends on the executor exposing a queue-on-teleport function.
+-- Auto Execute queue helper adapted from the working full RYU Hub implementation.
+-- It downloads the configured GitHub source after the next successful server transfer.
 local AUTO_EXECUTE_URL = "https://raw.githubusercontent.com/hazeyxz/MAIN-SCRIPT/refs/heads/main/SPTS"
-local function queueAutoExecute(reason)
-    local queueFunction = nil
+local autoExecQueued = false
+local captureReturnPosition -- assigned after the character-root helpers are defined
 
-    if type(queue_on_teleport) == "function" then
-        queueFunction = queue_on_teleport
-    elseif type(queueonteleport) == "function" then
-        queueFunction = queueonteleport
-    elseif type(genv.queue_on_teleport) == "function" then
-        queueFunction = genv.queue_on_teleport
-    elseif type(genv.queueonteleport) == "function" then
-        queueFunction = genv.queueonteleport
-    elseif type(syn) == "table" and type(syn.queue_on_teleport) == "function" then
-        queueFunction = function(code) return syn.queue_on_teleport(code) end
+local function buildAutoExecPayload(url, returnSnapshot)
+    local positionCode = "nil"
+    if type(returnSnapshot) == "table" then
+        local x, y, z = tonumber(returnSnapshot.X), tonumber(returnSnapshot.Y), tonumber(returnSnapshot.Z)
+        local placeId, capturedAt = tonumber(returnSnapshot.PlaceId), tonumber(returnSnapshot.CapturedAt)
+        local function finiteNumber(value)
+            return value ~= nil and value == value and value > -math.huge and value < math.huge
+        end
+        if finiteNumber(x) and finiteNumber(y) and finiteNumber(z) and placeId and capturedAt then
+            positionCode = string.format("{Enabled=true, PlaceId=%d, X=%.5f, Y=%.5f, Z=%.5f, CapturedAt=%d}", placeId, x, y, z, capturedAt)
+        end
     end
+    return string.format([==[
+repeat task.wait() until game:IsLoaded()
+task.wait(2)
 
-    if not queueFunction then
-        pushLog("Auto-execute unavailable: this executor has no queue-on-teleport support.")
-        return false
-    end
+-- Avoid duplicate queued launches in the same server, but permit the next server.
+local g = (type(getgenv) == "function" and getgenv()) or _G
+local job = tostring(game.JobId or "")
+if job ~= "" and g.RYU_NEARBY_AUTOEXEC_LAST_JOB == job then return end
+if job ~= "" then g.RYU_NEARBY_AUTOEXEC_LAST_JOB = job end
 
-    local queuedSource = string.format([[
-        local sourceUrl = %q
-        local okDownload, source = pcall(function()
-            return game:HttpGet(sourceUrl)
-        end)
-        if okDownload and type(source) == "string" and source ~= "" then
-            local loader = loadstring
-            if type(loader) == "function" then
-                local chunk = loader(source)
-                if type(chunk) == "function" then
-                    pcall(chunk)
-                end
+-- Carry the previous position only for this successful server transfer.
+g.RYU_NEARBY_PENDING_RETURN_POSITION = %s
+
+local url = %q
+local source = nil
+local okHttp, result = pcall(function() return game:HttpGet(url) end)
+if okHttp and type(result) == "string" and #result > 0 then
+    source = result
+else
+    local req = (type(request) == "function" and request)
+        or (type(http_request) == "function" and http_request)
+        or (type(syn) == "table" and syn.request)
+    if type(req) == "function" then
+        local okReq, response = pcall(req, {
+            Url = url,
+            Method = "GET",
+            Headers = { ["Accept"] = "text/plain" },
+        })
+        if okReq and type(response) == "table" then
+            local status = tonumber(response.StatusCode or response.Status or response.status_code) or 0
+            local body = response.Body or response.body
+            if status >= 200 and status < 300 and type(body) == "string" and #body > 0 then
+                source = body
             end
         end
-    ]], AUTO_EXECUTE_URL)
+    end
+end
 
-    local okQueue, queueResult, queueError = pcall(queueFunction, queuedSource)
-    if not okQueue or queueResult == false then
-        pushLog("Auto-execute queue failed: " .. tostring(okQueue and queueError or queueResult))
+local function clearJobGuard()
+    if job ~= "" and g.RYU_NEARBY_AUTOEXEC_LAST_JOB == job then
+        g.RYU_NEARBY_AUTOEXEC_LAST_JOB = nil
+    end
+end
+
+if not source then
+    warn("[RYU Nearby] Auto Execute: could not download the GitHub source.")
+    clearJobGuard()
+    return
+end
+
+if type(loadstring) ~= "function" then
+    warn("[RYU Nearby] Auto Execute: loadstring is unavailable in this executor.")
+    clearJobGuard()
+    return
+end
+
+local okCompile, fn, compileError = pcall(loadstring, source)
+if not okCompile or type(fn) ~= "function" then
+    warn("[RYU Nearby] Auto Execute compile error: " .. tostring(okCompile and compileError or fn))
+    clearJobGuard()
+    return
+end
+
+task.spawn(function()
+    local okRun, runError = pcall(fn)
+    if not okRun then
+        warn("[RYU Nearby] Auto Execute runtime error: " .. tostring(runError))
+    end
+end)
+]==], positionCode, url or "")
+end
+
+local function getQueueFunction()
+    if type(queue_on_teleport) == "function" then return queue_on_teleport end
+    if type(queueonteleport) == "function" then return queueonteleport end
+    if type(syn) == "table" and type(syn.queue_on_teleport) == "function" then return syn.queue_on_teleport end
+    if type(fluxus) == "table" and type(fluxus.queue_on_teleport) == "function" then return fluxus.queue_on_teleport end
+    local okG, fn = pcall(function() return genv.queue_on_teleport end)
+    if okG and type(fn) == "function" then return fn end
+    return nil
+end
+
+local function queueAutoExecute(reason, returnSnapshot)
+    if autoExecQueued then return true end -- do not stack identical queue requests
+    local queueFunction = getQueueFunction()
+    if not queueFunction then
+        pushLog("Auto Execute unavailable: executor has no queue_on_teleport support.")
+        return false
+    end
+    if type(AUTO_EXECUTE_URL) ~= "string" or AUTO_EXECUTE_URL == "" then
+        pushLog("Auto Execute failed: GitHub URL is missing.")
         return false
     end
 
-    pushLog("Auto-execute queued for next teleport" .. (reason and (" (" .. tostring(reason) .. ")") or "") .. ".")
+    local snapshot = returnSnapshot
+    if snapshot == nil and CONFIG.AUTO_RETURN_POSITION and captureReturnPosition then
+        local okCapture, captured = pcall(captureReturnPosition)
+        if okCapture then snapshot = captured end
+    end
+    local okQueue, queueResult = pcall(queueFunction, buildAutoExecPayload(AUTO_EXECUTE_URL, snapshot))
+    if not okQueue or queueResult == false then
+        pushLog("Auto Execute queue failed: " .. tostring(okQueue and "executor rejected the queue" or queueResult))
+        return false
+    end
+    autoExecQueued = true
+    pushLog("Auto Execute queued for next teleport" .. (reason and (" (" .. tostring(reason) .. ")") or "") .. ".")
     return true
 end
 
@@ -376,6 +477,20 @@ local function findNearestPlayer()
     end
     if nearest then return nearest, math.sqrt(nearestDistance) end
     return nil, nil
+end
+
+captureReturnPosition = function()
+    if not CONFIG.AUTO_RETURN_POSITION then return nil end
+    local root = getRoot(player.Character)
+    if not root or not root:IsA("BasePart") then return nil end
+    local position = root.Position
+    return {
+        X = position.X,
+        Y = position.Y,
+        Z = position.Z,
+        PlaceId = game.PlaceId,
+        CapturedAt = os.time(),
+    }
 end
 
 -- Radius circle: Beam endpoints live on a separate invisible carrier Part in Workspace,
@@ -888,14 +1003,18 @@ local setAutoHop = makeToggleRow(nearbyCard, 80, "H", "Auto Hop Nearby Players",
     saveConfig()
 end)
 
-local safetyCard = makeCard(3, "REJOIN & INVISIBILITY", 154)
+local safetyCard = makeCard(3, "REJOIN, RETURN & INVISIBILITY", 194)
 local setAutoRejoin
 setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joining and queues this script to reload after teleport (executor support required).", CONFIG.AUTO_REJOIN, function(value)
     CONFIG.AUTO_REJOIN = value
     saveConfig()
 end)
+local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previous Position", "After a server hop, returns slowly only if the route is clear and no players are within 200 studs. Starts OFF.", CONFIG.AUTO_RETURN_POSITION, function(value)
+    CONFIG.AUTO_RETURN_POSITION = value
+    saveConfig()
+end)
 local setAutoInvisible
-setAutoInvisible = makeToggleRow(safetyCard, 80, "◌", "Auto Invisibility", "Uses the game's Invisibility skill when you are visible. Native T key remains available.", CONFIG.AUTO_INVISIBLE, function(value)
+setAutoInvisible = makeToggleRow(safetyCard, 130, "◌", "Auto Invisibility", "Uses the game's Invisibility skill when you are visible. Native T key remains available.", CONFIG.AUTO_INVISIBLE, function(value)
     CONFIG.AUTO_INVISIBLE = value
     if Invis then
         Invis.On = value
@@ -983,6 +1102,7 @@ local Rejoin = {Running = false, Requested = false, Reason = "connection lost"}
 local requestRejoin
 local function hopFailed(reason, serial)
     if not Hop.Busy or (serial and serial ~= Hop.Serial) then return end
+    autoExecQueued = false
     Hop.Busy = false
     Hop.LastAt = os.clock() - 10
     pushLog("Server hop failed: " .. tostring(reason))
@@ -994,11 +1114,16 @@ local function doHop(reason)
     Hop.Serial += 1
     local serial, originJob = Hop.Serial, tostring(game.JobId or "")
     Hop.LastAt = os.clock()
+    local returnSnapshot = nil
+    if CONFIG.AUTO_RETURN_POSITION and captureReturnPosition then
+        local okCapture, captured = pcall(captureReturnPosition)
+        if okCapture then returnSnapshot = captured end
+    end
     pushLog("Nearby player detected: " .. tostring(reason) .. ". Selecting another server...")
     task.spawn(function()
         local okPick, serverId = pcall(pickOtherServer)
         if not isCurrent() or not Hop.Busy or serial ~= Hop.Serial then return end
-        queueAutoExecute("nearby server hop")
+        queueAutoExecute("nearby server hop", returnSnapshot)
         local okTeleport, err
         if okPick and serverId then
             Hop.Recent[serverId] = os.time()
@@ -1074,14 +1199,27 @@ end
 
 track(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, message, failedPlaceId)
     if not isCurrent() or failedPlayer ~= player then return end
+    -- A rejected/failed transfer must release the latch so the next attempt can queue again.
+    autoExecQueued = false
     if Hop.Busy then
         hopFailed("teleport init failed: " .. tostring(message or result), Hop.Serial)
     elseif CONFIG.AUTO_REJOIN and (not failedPlaceId or failedPlaceId == game.PlaceId) then
         requestRejoin("teleport init failed: " .. tostring(message or result))
     end
+    -- Match the working full hub: restore the queue after a failed attempt, without stacking copies.
+    task.delay(1, function()
+        if isCurrent() then queueAutoExecute("retry after failed teleport") end
+    end)
 end))
 track(player.OnTeleport:Connect(function(state, placeId)
-    if not isCurrent() or state ~= Enum.TeleportState.Failed then return end
+    if not isCurrent() then return end
+    if state == Enum.TeleportState.Started or state == Enum.TeleportState.RequestedFromServer then
+        -- Covers transfers initiated outside this script as well as Auto Hop / Auto Rejoin.
+        queueAutoExecute("teleport starting")
+        return
+    end
+    if state ~= Enum.TeleportState.Failed then return end
+    autoExecQueued = false
     if Hop.Busy then
         hopFailed("teleport state failed", Hop.Serial)
     elseif CONFIG.AUTO_REJOIN then
@@ -1136,6 +1274,154 @@ startInvisibleWorker = function()
 end
 startInvisibleWorker()
 
+-- Return to the last location after a queued server transfer. This is not a true spawn override:
+-- Roblox spawns the character normally, then this optional routine uses a slow TweenService move.
+local function isReturnDestinationClear(targetPosition, radius)
+    local radiusSquared = radius * radius
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player then
+            local otherPosition = getLivingPosition(other.Character)
+            if otherPosition then
+                local delta = otherPosition - targetPosition
+                if delta:Dot(delta) <= radiusSquared then
+                    return false, other.Name
+                end
+            end
+        end
+    end
+    return true, nil
+end
+
+local function isPlayerNearRoute(position, radius)
+    local radiusSquared = radius * radius
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player then
+            local otherPosition = getLivingPosition(other.Character)
+            if otherPosition then
+                local delta = otherPosition - position
+                if delta:Dot(delta) <= radiusSquared then return true end
+            end
+        end
+    end
+    return false
+end
+
+local function restorePreviousPosition(targetPosition)
+    if not targetPosition or not CONFIG.AUTO_RETURN_POSITION then
+        ReturnState.Restoring = false
+        return
+    end
+
+    -- Wait for the new server and a living character to finish loading.
+    local character, humanoid, root
+    local waitUntil = os.clock() + 30
+    repeat
+        if not isCurrent() or ReturnState.Cancelled or not gui.Parent then
+            ReturnState.Restoring = false
+            return
+        end
+        character = player.Character
+        humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        root = getRoot(character)
+        if humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then break end
+        task.wait(0.5)
+    until os.clock() >= waitUntil
+
+    if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")) then
+        pushLog("Return skipped: character did not finish loading.")
+        ReturnState.Restoring = false
+        return
+    end
+
+    -- Allow other players and map geometry to replicate before checking the saved spot.
+    task.wait(5)
+    if not isCurrent() or ReturnState.Cancelled or player.Character ~= character then
+        ReturnState.Restoring = false
+        return
+    end
+
+    local destinationClear, nearbyName = isReturnDestinationClear(targetPosition, 200)
+    if not destinationClear then
+        pushLog("Return skipped: saved spot is occupied near " .. tostring(nearbyName) .. ".")
+        ReturnState.Restoring = false
+        return
+    end
+
+    local origin = root.Position
+    local offset = targetPosition - origin
+    local distance = offset.Magnitude
+    if distance <= 12 then
+        pushLog("Already near your previous position.")
+        ReturnState.Restoring = false
+        return
+    end
+    if distance > 3500 then
+        pushLog("Return skipped: saved spot is too far from this spawn (" .. math.floor(distance) .. " studs).")
+        ReturnState.Restoring = false
+        return
+    end
+
+    -- Only travel on a direct, unobstructed route. Never tween through walls or terrain.
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {character}
+    rayParams.IgnoreWater = false
+    local obstruction = workspace:Raycast(origin, offset, rayParams)
+    if obstruction then
+        pushLog("Return skipped: the route is blocked by " .. obstruction.Instance.Name .. ".")
+        ReturnState.Restoring = false
+        return
+    end
+
+    if humanoid.Health <= 0 or player.Character ~= character then
+        pushLog("Return cancelled: character changed or died.")
+        ReturnState.Restoring = false
+        return
+    end
+
+    -- Keep movement gradual and stop if another player approaches during the return.
+    local duration = math.clamp(distance / 18, 2, 200)
+    local targetCFrame = CFrame.new(targetPosition, targetPosition + root.CFrame.LookVector)
+    local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
+    ReturnState.Tween = movement
+    pushLog("Returning to previous position carefully (" .. math.floor(distance) .. " studs).")
+    movement:Play()
+
+    while movement.PlaybackState == Enum.PlaybackState.Playing do
+        if not isCurrent() or ReturnState.Cancelled or not gui.Parent
+            or player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
+            pcall(function() movement:Cancel() end)
+            break
+        end
+        if isPlayerNearRoute(root.Position, 80) then
+            pcall(function() movement:Cancel() end)
+            pushLog("Return stopped: another player approached your route.")
+            break
+        end
+        task.wait(0.5)
+    end
+
+    local completed = movement.PlaybackState == Enum.PlaybackState.Completed
+    if ReturnState.Tween == movement then ReturnState.Tween = nil end
+    if completed and isCurrent() and not ReturnState.Cancelled then
+        local finalRoot = getRoot(player.Character)
+        if finalRoot and (finalRoot.Position - targetPosition).Magnitude <= 15 then
+            pushLog("Returned to your previous position.")
+        else
+            pushLog("Return did not fully complete; the server may have corrected your position.")
+        end
+    end
+    ReturnState.Restoring = false
+end
+
+if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION then
+    task.spawn(function()
+        restorePreviousPosition(pendingReturnPosition)
+    end)
+else
+    ReturnState.Restoring = false
+end
+
 -- Small status updates and nearby-triggered Auto Hop.
 task.spawn(function()
     while isCurrent() and gui.Parent do
@@ -1143,7 +1429,7 @@ task.spawn(function()
         if other and distance then
             nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
             nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
-            if CONFIG.AUTO_HOP_ENABLED and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
+            if CONFIG.AUTO_HOP_ENABLED and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
                 doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
             end
         else
@@ -1166,6 +1452,7 @@ end)
 setIgnoreFriends(CONFIG.AUTO_HOP_IGNORE_FRIENDS, true)
 setAutoHop(CONFIG.AUTO_HOP_ENABLED, true)
 setAutoRejoin(CONFIG.AUTO_REJOIN, true)
+setReturnPosition(CONFIG.AUTO_RETURN_POSITION, true)
 setAutoInvisible(CONFIG.AUTO_INVISIBLE, true)
 setESP(CONFIG.ESP_ENABLED, true)
 setESPEnabled(CONFIG.ESP_ENABLED)
@@ -1300,6 +1587,8 @@ end)
 
 -- Safe cleanup if the UI is destroyed or the script is re-executed.
 gui.Destroying:Connect(function()
+    ReturnState.Cancelled = true
+    if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
     if genv.RYU_NEARBY_GUI == gui then genv.RYU_NEARBY_GUI = nil end
     if genv.RYU_NEARBY_REOPEN_GUI == reopenGui then genv.RYU_NEARBY_REOPEN_GUI = nil end
     if reopenGui and reopenGui.Parent then pcall(function() reopenGui:Destroy() end) end
