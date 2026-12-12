@@ -23,6 +23,10 @@ local HttpService = game:GetService("HttpService")
 local GuiService = game:GetService("GuiService")
 local player = Players.LocalPlayer
 local statusLog, Invis, startInvisibleWorker, setESPEnabled
+local startSelectedAreaTween, stopSelectedAreaTween
+local Hop, Rejoin
+local ManualTweenState = {Active = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil}
+local selectedTrainingArea = nil
 
 -- Single-instance cleanup: remove old UI, previews, and tracked connections.
 local genv = (type(getgenv) == "function" and getgenv()) or _G
@@ -372,14 +376,42 @@ local navButton = make("TextButton", {Position = UDim2.fromOffset(7, 36), Size =
 round(navButton, 10)
 local navMark = make("Frame", {Position = UDim2.fromOffset(7, 9), Size = UDim2.fromOffset(3, 18), BackgroundColor3 = C.accent, BorderSizePixel = 0}, navButton)
 round(navMark, 3)
-make("TextLabel", {Position = UDim2.fromOffset(12, 82), Size = UDim2.new(1, -24, 0, 46), BackgroundTransparency = 1, Text = "Only the nearby-player, server transfer, rejoin and invisibility controls are loaded.", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
+local autoTweenNavButton = make("TextButton", {Position = UDim2.fromOffset(7, 78), Size = UDim2.new(1, -14, 0, 36), BackgroundColor3 = C.navIdle, Text = "   ⇢   Auto Tween", TextColor3 = C.sub, TextSize = 11, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false}, sidebar)
+round(autoTweenNavButton, 10)
+local autoTweenNavMark = make("Frame", {Position = UDim2.fromOffset(7, 9), Size = UDim2.fromOffset(3, 18), BackgroundColor3 = C.accent, BorderSizePixel = 0, Visible = false}, autoTweenNavButton)
+round(autoTweenNavMark, 3)
+make("TextLabel", {Position = UDim2.fromOffset(12, 128), Size = UDim2.new(1, -24, 0, 80), BackgroundTransparency = 1, Text = "Nearby Player: detection, server hop, rejoin and invisibility.\n\nAuto Tween: manually select one training destination.", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
 
 local rightPane = make("Frame", {Name = "RightPane", Position = UDim2.fromOffset(168, 52), Size = UDim2.new(1, -176, 1, -60), BackgroundTransparency = 1}, win)
-make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "Nearby Player", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
-make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "3D detection radius  •  automatic server hop  •  rejoin  •  game invisibility", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
-local content = make("ScrollingFrame", {Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, rightPane)
+local nearbyPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "Nearby Player", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
+local nearbyPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "3D detection radius  •  automatic server hop  •  rejoin  •  game invisibility", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
+local content = make("ScrollingFrame", {Name = "NearbyPageContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, rightPane)
 make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, content)
 make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, content)
+
+local autoTweenPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "Auto Tween", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+local autoTweenPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Choose one training area  •  TWEEN moves only to your selected destination", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+local autoTweenContent = make("ScrollingFrame", {Name = "AutoTweenPageContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, rightPane)
+make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, autoTweenContent)
+make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, autoTweenContent)
+
+local function switchPage(pageName)
+    local showNearby = pageName ~= "autoTween"
+    nearbyPageTitle.Visible = showNearby
+    nearbyPageSubtitle.Visible = showNearby
+    content.Visible = showNearby
+    autoTweenPageTitle.Visible = not showNearby
+    autoTweenPageSubtitle.Visible = not showNearby
+    autoTweenContent.Visible = not showNearby
+    navButton.BackgroundColor3 = showNearby and C.navActive or C.navIdle
+    navButton.TextColor3 = showNearby and C.text or C.sub
+    navMark.Visible = showNearby
+    autoTweenNavButton.BackgroundColor3 = (not showNearby) and C.navActive or C.navIdle
+    autoTweenNavButton.TextColor3 = (not showNearby) and C.text or C.sub
+    autoTweenNavMark.Visible = not showNearby
+end
+track(navButton.Activated:Connect(function() switchPage("nearby") end))
+track(autoTweenNavButton.Activated:Connect(function() switchPage("autoTween") end))
 
 local statusCard = make("Frame", {LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 78), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, content)
 round(statusCard, 14)
@@ -440,6 +472,129 @@ local function getLivingPosition(character)
     local root = getRoot(character)
     if not humanoid or humanoid.Health <= 0 or not root then return nil end
     return root.Position
+end
+
+-- One-shot Auto Tween: moves only to the selected training coordinate; it never starts a farm.
+-- Direct routes are checked first; blocked routes are rejected instead of clipping through map geometry.
+stopSelectedAreaTween = function(message, quiet)
+    ManualTweenState.Serial += 1
+    local activeTween = ManualTweenState.Tween
+    ManualTweenState.Tween = nil
+    ManualTweenState.Active = false
+    ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+    if activeTween then pcall(function() activeTween:Cancel() end) end
+    if tweenStatusLabel and tweenStatusLabel.Parent then
+        tweenStatusLabel.Text = message or "Movement stopped."
+        tweenStatusLabel.TextColor3 = C.sub
+    end
+    if not quiet and message then pushLog(message) end
+end
+
+startSelectedAreaTween = function(area)
+    if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then return false end
+    if ReturnState.Restoring or ReturnState.Tween then
+        tweenStatusLabel.Text = "Cannot start: previous-position return is active."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
+    if (Hop and Hop.Busy) or (Rejoin and Rejoin.Running) then
+        tweenStatusLabel.Text = "Cannot start during a server transfer or rejoin."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = getRoot(character)
+    if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")) then
+        tweenStatusLabel.Text = "Cannot start: your character is not ready/alive."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
+
+    if ManualTweenState.Active then stopSelectedAreaTween("Previous movement replaced.", true) end
+    local origin = root.Position
+    local destination = area.Position
+    local offset = destination - origin
+    local distance = offset.Magnitude
+    if distance <= 8 then
+        tweenStatusLabel.Text = "Already at or very near " .. area.Name .. "."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(120, 220, 155)
+        return true
+    end
+    if distance > 20000 then
+        tweenStatusLabel.Text = "Destination is too far away (20,000-stud safety limit)."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
+
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {character}
+    rayParams.IgnoreWater = false
+    local obstruction = workspace:Raycast(origin, offset, rayParams)
+    if obstruction then
+        tweenStatusLabel.Text = "Route blocked by " .. tostring(obstruction.Instance.Name) .. "; no movement started."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
+
+    ManualTweenState.Serial += 1
+    local serial = ManualTweenState.Serial
+    ManualTweenState.Active = true
+    ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = character, humanoid, root
+    local duration = math.clamp(distance / 65, 1.5, 300)
+    local targetCFrame = CFrame.new(destination, destination + root.CFrame.LookVector)
+    local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
+    ManualTweenState.Tween = movement
+    tweenStatusLabel.Text = "Tweening to " .. area.Name .. " • " .. math.floor(distance) .. " studs."
+    tweenStatusLabel.TextColor3 = C.accent
+    pushLog("Auto Tween started: " .. area.Name .. ".")
+    movement:Play()
+
+    task.spawn(function()
+        while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial
+            and movement.PlaybackState == Enum.PlaybackState.Playing do
+            if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
+                pcall(function() movement:Cancel() end)
+                break
+            end
+            -- Recheck the remaining direct route so new map obstructions are not ignored.
+            local currentPosition = root.Position
+            local remaining = destination - currentPosition
+            if remaining.Magnitude > 2 then
+                local blocked = workspace:Raycast(currentPosition, remaining, rayParams)
+                if blocked then
+                    pcall(function() movement:Cancel() end)
+                    tweenStatusLabel.Text = "Tween stopped: route became blocked by " .. tostring(blocked.Instance.Name) .. "."
+                    tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+                    break
+                end
+            end
+            task.wait(0.35)
+        end
+        local completed = movement.PlaybackState == Enum.PlaybackState.Completed
+        if ManualTweenState.Serial == serial then
+            ManualTweenState.Tween = nil
+            ManualTweenState.Active = false
+            ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+            if completed and isCurrent() then
+                local finalRoot = getRoot(player.Character)
+                if finalRoot and (finalRoot.Position - destination).Magnitude <= 16 then
+                    tweenStatusLabel.Text = "Arrived at " .. area.Name .. ". No farming was started."
+                    tweenStatusLabel.TextColor3 = Color3.fromRGB(120, 220, 155)
+                    pushLog("Auto Tween finished: " .. area.Name .. ".")
+                else
+                    tweenStatusLabel.Text = "Tween ended, but the game corrected your position."
+                    tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+                end
+            elseif isCurrent() and not tweenStatusLabel.Text:find("blocked", 1, true) then
+                tweenStatusLabel.Text = "Tween cancelled or interrupted."
+                tweenStatusLabel.TextColor3 = C.sub
+            end
+        end
+    end)
+    return true
 end
 local friendCache = {}
 local function isFriend(other)
@@ -1034,11 +1189,103 @@ end)
 local statusCard2 = makeCard(5, "ACTIVITY LOG", 54)
 statusLog = make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Ready. Three cyan rings follow your character independently.", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, statusCard2)
 
+-- Training locations copied from the uploaded RYU Hub source's ALL_LOCATIONS and STAT_OPTIONS.
+-- Stone (FS) is included because it appears in STAT_OPTIONS but is absent from ALL_LOCATIONS.
+local TRAINING_AREAS = {
+    {Name = "100 BT", Group = "BT", Position = Vector3.new(365, 250, -447)},
+    {Name = "10K BT", Group = "BT", Position = Vector3.new(357, 264, -490)},
+    {Name = "100K BT", Group = "BT", Position = Vector3.new(1635, 260, 2248)},
+    {Name = "1M BT", Group = "BT", Position = Vector3.new(-2305, 976, 1074)},
+    {Name = "10M BT", Group = "BT", Position = Vector3.new(-2018, 714, -1868)},
+    {Name = "1B BT", Group = "BT", Position = Vector3.new(-244, 287, 981)},
+    {Name = "100B BT", Group = "BT", Position = Vector3.new(-265, 281, 990)},
+    {Name = "10T BT", Group = "BT", Position = Vector3.new(-268, 281, 1007)},
+    {Name = "Stone (FS)", Group = "FS", Position = Vector3.new(408, 272, 984)},
+    {Name = "Crystal (FS)", Group = "FS", Position = Vector3.new(-2276, 1943, 1058)},
+    {Name = "1B FS", Group = "FS", Position = Vector3.new(1176, 4789, -2292)},
+    {Name = "100B FS", Group = "FS", Position = Vector3.new(1382, 9274, 1646)},
+    {Name = "10T FS", Group = "FS", Position = Vector3.new(-360, 15735, -8)},
+    {Name = "1M PSY", Group = "PSY", Position = Vector3.new(-2528, 5486, -537)},
+    {Name = "1B PSY", Group = "PSY", Position = Vector3.new(-2564, 5501, -438)},
+    {Name = "1T PSY", Group = "PSY", Position = Vector3.new(-2582, 5516, -500)},
+    {Name = "1QA PSY", Group = "PSY", Position = Vector3.new(-2547, 5410, -484)},
+    {Name = "100QA PSY", Group = "PSY", Position = Vector3.new(-2566, 5518, -548)},
+    {Name = "10QI PSY", Group = "PSY", Position = Vector3.new(-2599, 5518, -451)},
+    {Name = "1SX PSY", Group = "PSY", Position = Vector3.new(-2597, 5554, -554)},
+    {Name = "250SX PSY", Group = "PSY", Position = Vector3.new(-2631, 5571, -422)},
+    {Name = "60SP PSY", Group = "PSY", Position = Vector3.new(-2629, 5550, -503)},
+    {Name = "150OC PSY", Group = "PSY", Position = Vector3.new(-2742, 5631, -548)},
+    {Name = "Movement Speed", Group = "MS", Position = Vector3.new(-446, 266, 1452)},
+    {Name = "Jump Force", Group = "JF", Position = Vector3.new(-460, 262, 1484)},
+}
+selectedTrainingArea = TRAINING_AREAS[1]
+
+local tweenInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 62), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, autoTweenContent)
+round(tweenInfoCard, 14)
+border(tweenInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "MANUAL TRAINING-AREA MOVEMENT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, tweenInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select one destination, then press TWEEN. This does not start farming, equip tools, or activate training remotes.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
+
+local areaSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 288), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+round(areaSelectCard, 14)
+border(areaSelectCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "SELECT TRAINING AREA  •  25 DESTINATIONS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, areaSelectCard)
+local areaSearchBox = make("TextBox", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 29), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, Text = "", PlaceholderText = "Search by area name or stat (BT / FS / PSY / MS / JF)...", PlaceholderColor3 = C.sub, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left}, areaSelectCard)
+round(areaSearchBox, 8)
+make("UIPadding", {PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9)}, areaSearchBox)
+local selectedAreaLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 65), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Selected: " .. selectedTrainingArea.Name .. "  •  " .. selectedTrainingArea.Group, TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, areaSelectCard)
+local areaList = make("ScrollingFrame", {Position = UDim2.fromOffset(13, 87), Size = UDim2.new(1, -26, 0, 185), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, areaSelectCard)
+round(areaList, 8)
+make("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, areaList)
+make("UIPadding", {PaddingTop = UDim.new(0, 5), PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5)}, areaList)
+local areaRows = {}
+local noAreaResults = make("TextLabel", {Size = UDim2.new(1, -10, 0, 28), BackgroundTransparency = 1, Text = "No matching training area.", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, Visible = false}, areaList)
+local function refreshAreaRows()
+    local query = string.lower(areaSearchBox.Text or "")
+    local visibleCount = 0
+    for _, record in ipairs(areaRows) do
+        local searchText = string.lower(record.Area.Name .. " " .. record.Area.Group)
+        local show = query == "" or string.find(searchText, query, 1, true) ~= nil
+        record.Button.Visible = show
+        if show then visibleCount += 1 end
+        record.Button.BackgroundColor3 = (selectedTrainingArea == record.Area) and C.btnActive or C.btnIdle
+    end
+    noAreaResults.Visible = visibleCount == 0
+end
+for index, area in ipairs(TRAINING_AREAS) do
+    local rowButton = make("TextButton", {Name = "TrainingArea_" .. tostring(index), LayoutOrder = index, Size = UDim2.new(1, -4, 0, 29), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. area.Name .. "    •    " .. area.Group, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, areaList)
+    round(rowButton, 7)
+    rowButton.Activated:Connect(function()
+        selectedTrainingArea = area
+        selectedAreaLabel.Text = "Selected: " .. area.Name .. "  •  " .. area.Group
+        refreshAreaRows()
+    end)
+    table.insert(areaRows, {Area = area, Button = rowButton})
+end
+track(areaSearchBox:GetPropertyChangedSignal("Text"):Connect(refreshAreaRows))
+refreshAreaRows()
+
+local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 94), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+round(tweenControlsCard, 14)
+border(tweenControlsCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "MOVEMENT CONTROLS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
+local tweenSelectedButton = make("TextButton", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnActive, BorderSizePixel = 0, AutoButtonColor = false, Text = "TWEEN SELECTED", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, tweenControlsCard)
+round(tweenSelectedButton, 9)
+local stopSelectedButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, tweenControlsCard)
+round(stopSelectedButton, 9)
+local tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 67), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. No movement active.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+tweenSelectedButton.Activated:Connect(function()
+    if startSelectedAreaTween then startSelectedAreaTween(selectedTrainingArea) end
+end)
+stopSelectedButton.Activated:Connect(function()
+    if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.") end
+end)
+
 -- Radius circle is visible by default, independently of whether Auto Hop is enabled.
 if player.Character then queuePreview(player.Character) end
 
 -- Public-server selection and nearby-triggered hop. HTTP failures safely fall back to Roblox matchmaking.
-local Hop = {Busy = false, LastAt = 0, Serial = 0, Recent = {}}
+Hop = {Busy = false, LastAt = 0, Serial = 0, Recent = {}}
 local function jsonServerList(body)
     if type(body) ~= "string" or body == "" then return nil end
     local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
@@ -1098,7 +1345,7 @@ local function pickOtherServer()
     if fallback and #fallback > 0 then return fallback[math.random(1, #fallback)] end
     return nil
 end
-local Rejoin = {Running = false, Requested = false, Reason = "connection lost"}
+Rejoin = {Running = false, Requested = false, Reason = "connection lost"}
 local requestRejoin
 local function hopFailed(reason, serial)
     if not Hop.Busy or (serial and serial ~= Hop.Serial) then return end
@@ -1109,7 +1356,7 @@ local function hopFailed(reason, serial)
     if CONFIG.AUTO_REJOIN and requestRejoin then task.delay(2, function() requestRejoin("nearby hop failed") end) end
 end
 local function doHop(reason)
-    if not isCurrent() or Hop.Busy or (os.clock() - Hop.LastAt) < 20 then return false end
+    if not isCurrent() or ManualTweenState.Active or Hop.Busy or (os.clock() - Hop.LastAt) < 20 then return false end
     Hop.Busy = true
     Hop.Serial += 1
     local serial, originJob = Hop.Serial, tostring(game.JobId or "")
@@ -1144,6 +1391,7 @@ end
 -- Auto Rejoin owns retries after a disconnect/failed transfer. It never competes with an active nearby hop.
 requestRejoin = function(reason)
     if not isCurrent() or not CONFIG.AUTO_REJOIN then return end
+    if ManualTweenState.Active and stopSelectedAreaTween then stopSelectedAreaTween("Stopped because Auto Rejoin started.", true) end
     if Hop.Busy then
         Rejoin.Requested = true
         Rejoin.Reason = tostring(reason or "connection lost")
@@ -1214,6 +1462,7 @@ end))
 track(player.OnTeleport:Connect(function(state, placeId)
     if not isCurrent() then return end
     if state == Enum.TeleportState.Started or state == Enum.TeleportState.RequestedFromServer then
+        if ManualTweenState.Active and stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a server transfer started.", true) end
         -- Covers transfers initiated outside this script as well as Auto Hop / Auto Rejoin.
         queueAutoExecute("teleport starting")
         return
@@ -1429,7 +1678,7 @@ task.spawn(function()
         if other and distance then
             nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
             nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
-            if CONFIG.AUTO_HOP_ENABLED and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
+            if CONFIG.AUTO_HOP_ENABLED and not ManualTweenState.Active and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
                 doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
             end
         else
@@ -1587,6 +1836,7 @@ end)
 
 -- Safe cleanup if the UI is destroyed or the script is re-executed.
 gui.Destroying:Connect(function()
+    if stopSelectedAreaTween then stopSelectedAreaTween("Script unloaded.", true) end
     ReturnState.Cancelled = true
     if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
     if genv.RYU_NEARBY_GUI == gui then genv.RYU_NEARBY_GUI = nil end
