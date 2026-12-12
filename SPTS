@@ -56,7 +56,7 @@ if type(queuedPosition) == "table" and queuedPosition.Enabled == true
         pendingReturnPosition = Vector3.new(x, y, z)
     end
 end
-local ReturnState = {Restoring = pendingReturnPosition ~= nil, Tween = nil, Cancelled = false}
+local ReturnState = {Restoring = pendingReturnPosition ~= nil, Tween = nil, Cancelled = false, CancelRequested = false}
 
 if type(genv.RYU_NEARBY_CONNECTIONS) == "table" then
     for _, connection in ipairs(genv.RYU_NEARBY_CONNECTIONS) do
@@ -502,6 +502,26 @@ local function getLivingPosition(character)
     return root.Position
 end
 
+-- Check long routes as multiple bounded raycasts instead of relying on one
+-- potentially overlong Workspace:Raycast direction. The route remains straight;
+-- this only makes the obstruction test cover the complete distance reliably.
+local function raycastRoute(fromPosition, toPosition, rayParams)
+    local delta = toPosition - fromPosition
+    local distance = delta.Magnitude
+    if distance <= 0.05 then return nil end
+    local direction = delta.Unit
+    local segmentLength = 10000
+    local travelled = 0
+    while travelled < distance do
+        local step = math.min(segmentLength, distance - travelled)
+        local segmentOrigin = fromPosition + direction * travelled
+        local hit = workspace:Raycast(segmentOrigin, direction * step, rayParams)
+        if hit then return hit end
+        travelled += step
+    end
+    return nil
+end
+
 -- Natural-flight input helpers. The mode uses the game's own double-Space flight input,
 -- then steers with a held W input while the camera aims toward the selected destination.
 -- It does not set the character CFrame, create body movers, or enable noclip.
@@ -565,15 +585,59 @@ local function sendNaturalFlightKey(keyName, isDown)
     return ok
 end
 
+local function forceReleaseNaturalFlightKey(keyName)
+    local keyInfo = FLIGHT_KEYCODES[keyName]
+    if not keyInfo then return false end
+
+    local candidates, seen = {}, {}
+    local function addBackend(backend)
+        if type(backend) == "table" and not seen[backend] then
+            seen[backend] = true
+            candidates[#candidates + 1] = backend
+        end
+    end
+
+    -- Release through the exact backend that pressed the key first, then try
+    -- the other supported backend in case the first API stopped responding.
+    addBackend(NaturalFlightState.PressedKeys[keyName])
+    addBackend(NaturalFlightState.Backend)
+    addBackend(getExecutorFlightBackend())
+    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+    if okVim and vim and type(vim.SendKeyEvent) == "function" then
+        addBackend({Kind = "VirtualInputManager", Service = vim})
+    end
+
+    for _, backend in ipairs(candidates) do
+        local okRelease = false
+        if backend.Kind == "VirtualInputManager" then
+            okRelease = pcall(function()
+                backend.Service:SendKeyEvent(false, keyInfo.Enum, false, game)
+            end)
+        elseif backend.Kind == "ExecutorKeyInput" and type(backend.KeyUp) == "function" then
+            okRelease = pcall(backend.KeyUp, keyInfo.Virtual)
+        end
+        if okRelease then
+            NaturalFlightState.PressedKeys[keyName] = nil
+            return true
+        end
+    end
+    return false
+end
+
 local function releaseNaturalFlightControls(restoreCamera)
     local pressedNames = {}
     for keyName in pairs(NaturalFlightState.PressedKeys) do
         table.insert(pressedNames, keyName)
     end
     for _, keyName in ipairs(pressedNames) do
-        pcall(sendNaturalFlightKey, keyName, false)
+        if not forceReleaseNaturalFlightKey(keyName) then
+            warn("[RYU Nearby] Could not confirm release of simulated key " .. tostring(keyName) .. ".")
+        end
     end
-    table.clear(NaturalFlightState.PressedKeys)
+    -- Keep failed releases recorded so a later STOP/unload/re-execution can retry.
+    if next(NaturalFlightState.PressedKeys) == nil then
+        table.clear(NaturalFlightState.PressedKeys)
+    end
     if NaturalFlightState.AimConnection then
         pcall(function() NaturalFlightState.AimConnection:Disconnect() end)
         NaturalFlightState.AimConnection = nil
@@ -593,7 +657,9 @@ end
 local function tapNaturalFlightKey(keyName)
     if not sendNaturalFlightKey(keyName, true) then return false end
     task.wait(0.09)
-    sendNaturalFlightKey(keyName, false)
+    if not sendNaturalFlightKey(keyName, false) then
+        error("Could not release the simulated " .. tostring(keyName) .. " key.")
+    end
     return true
 end
 
@@ -665,7 +731,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.FilterDescendantsInstances = {character}
     rayParams.IgnoreWater = false
-    local obstruction = workspace:Raycast(origin, offset, rayParams)
+    local obstruction = raycastRoute(origin, destination, rayParams)
     if obstruction then
         statusTarget.Text = "Route blocked by " .. tostring(obstruction.Instance.Name) .. "; no movement started."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -761,7 +827,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                         error("No flight progress detected. The game's flight controls may differ from the expected double-Space + W behavior.")
                     end
                     if remainingDistance > 3 then
-                        local blocked = workspace:Raycast(root.Position, remaining, rayParams)
+                        local blocked = raycastRoute(root.Position, destination, rayParams)
                         if blocked then
                             error("Flight route blocked by " .. tostring(blocked.Instance.Name) .. "; stopped without noclip.")
                         end
@@ -820,7 +886,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
             local currentPosition = root.Position
             local remaining = destination - currentPosition
             if remaining.Magnitude > 2 then
-                local blocked = workspace:Raycast(currentPosition, remaining, rayParams)
+                local blocked = raycastRoute(currentPosition, destination, rayParams)
                 if blocked then
                     pcall(function() movement:Cancel() end)
                     statusTarget.Text = "Tween stopped: route became blocked by " .. tostring(blocked.Instance.Name) .. "."
@@ -1425,6 +1491,11 @@ setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joi
 end)
 local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previous Position", "After a server hop, returns slowly only if the route is clear and no players are within 200 studs. Starts OFF.", CONFIG.AUTO_RETURN_POSITION, function(value)
     CONFIG.AUTO_RETURN_POSITION = value
+    if not value then
+        ReturnState.CancelRequested = true
+        if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
+        pushLog("Previous-position return disabled; any active return is stopping.")
+    end
     saveConfig()
 end)
 local setAutoInvisible
@@ -1927,7 +1998,8 @@ local function restorePreviousPosition(targetPosition)
     local character, humanoid, root
     local waitUntil = os.clock() + 30
     repeat
-        if not isCurrent() or ReturnState.Cancelled or not gui.Parent then
+        if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
+            or not CONFIG.AUTO_RETURN_POSITION or not gui.Parent then
             ReturnState.Restoring = false
             return
         end
@@ -1946,7 +2018,8 @@ local function restorePreviousPosition(targetPosition)
 
     -- Allow other players and map geometry to replicate before checking the saved spot.
     task.wait(5)
-    if not isCurrent() or ReturnState.Cancelled or player.Character ~= character then
+    if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
+        or not CONFIG.AUTO_RETURN_POSITION or player.Character ~= character then
         ReturnState.Restoring = false
         return
     end
@@ -1977,7 +2050,7 @@ local function restorePreviousPosition(targetPosition)
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.FilterDescendantsInstances = {character}
     rayParams.IgnoreWater = false
-    local obstruction = workspace:Raycast(origin, offset, rayParams)
+    local obstruction = raycastRoute(origin, targetPosition, rayParams)
     if obstruction then
         pushLog("Return skipped: the route is blocked by " .. obstruction.Instance.Name .. ".")
         ReturnState.Restoring = false
@@ -1999,10 +2072,23 @@ local function restorePreviousPosition(targetPosition)
     movement:Play()
 
     while movement.PlaybackState == Enum.PlaybackState.Playing do
-        if not isCurrent() or ReturnState.Cancelled or not gui.Parent
+        if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
+            or not CONFIG.AUTO_RETURN_POSITION or not gui.Parent
             or player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
             pcall(function() movement:Cancel() end)
+            if ReturnState.CancelRequested or not CONFIG.AUTO_RETURN_POSITION then
+                pushLog("Return stopped because the option was turned OFF.")
+            end
             break
+        end
+        local remainingRoute = targetPosition - root.Position
+        if remainingRoute.Magnitude > 2 then
+            local newObstruction = raycastRoute(root.Position, targetPosition, rayParams)
+            if newObstruction then
+                pcall(function() movement:Cancel() end)
+                pushLog("Return stopped: route became blocked by " .. tostring(newObstruction.Instance.Name) .. ".")
+                break
+            end
         end
         if isPlayerNearRoute(root.Position, 80) then
             pcall(function() movement:Cancel() end)
@@ -2072,9 +2158,14 @@ setESPEnabled(CONFIG.ESP_ENABLED)
 -- The reopen control lives in its own ScreenGui above the main UI, so it remains
 -- clickable even while the main window is invisible or animating closed.
 local dragging, dragInput, dragStart, startPosition = false, nil, nil, nil
+local function pointInside(guiObject, point)
+    local position, size = guiObject.AbsolutePosition, guiObject.AbsoluteSize
+    return point.X >= position.X and point.X <= position.X + size.X
+        and point.Y >= position.Y and point.Y <= position.Y + size.Y
+end
 track(topBar.InputBegan:Connect(function(input)
     if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-        if input.Position.X < closeButton.AbsolutePosition.X - 4 then
+        if not pointInside(minButton, input.Position) and not pointInside(closeButton, input.Position) then
             dragging = true
             dragStart = input.Position
             startPosition = win.Position
