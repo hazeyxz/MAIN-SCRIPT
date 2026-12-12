@@ -18,7 +18,6 @@ local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
-local PathfindingService = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
@@ -522,95 +521,169 @@ local function raycastRoute(fromPosition, toPosition, rayParams)
     return nil
 end
 
--- Build a route that avoids collidable map geometry. Prefer the direct segment;
--- when blocked, ask Roblox PathfindingService for walkable waypoints. No noclip,
--- collision changes, or direct teleport fallback is used.
-local function buildTweenRoute(character, humanoid, root, destination, rayParams)
-    local origin = root.Position
-    local directBlock = raycastRoute(origin, destination, rayParams)
-    if not directBlock then
-        return {{Position = destination, Action = Enum.PathWaypointAction.Walk}}, "Direct", nil
-    end
-
-    local agentRadius = math.clamp(math.max(root.Size.X, root.Size.Z) * 0.5 + 0.35, 1.5, 3.5)
-    local agentHeight = math.clamp(humanoid.HipHeight + root.Size.Y + 1.5, 4.5, 8)
-    local path
-    local pathCreated = pcall(function()
-        path = PathfindingService:CreatePath({
-            AgentRadius = agentRadius,
-            AgentHeight = agentHeight,
-            AgentCanJump = true,
-            AgentCanClimb = true,
-            WaypointSpacing = 7,
-        })
-    end)
-
-    if pathCreated and path then
-        local computed = pcall(function()
-            path:ComputeAsync(origin, destination)
+-- Flight sweep checks an avatar-sized radius instead of only the root's center ray.
+-- Spherecast is preferred; Raycast remains a compatibility fallback.
+local function flightSweepRoute(fromPosition, toPosition, root, rayParams)
+    local delta = toPosition - fromPosition
+    local distance = delta.Magnitude
+    if distance <= 0.05 then return nil end
+    local direction = delta.Unit
+    local radius = math.clamp(math.max(root.Size.X, root.Size.Z) * 0.55 + 0.15, 0.85, 1.55)
+    local segmentLength = 10000
+    local travelled = 0
+    while travelled < distance do
+        local step = math.min(segmentLength, distance - travelled)
+        local segmentOrigin = fromPosition + direction * travelled
+        local segmentDirection = direction * step
+        local hit = nil
+        local okSphere, sphereResult = pcall(function()
+            return workspace:Spherecast(segmentOrigin, radius, segmentDirection, rayParams)
         end)
-        if computed and path.Status == Enum.PathStatus.Success then
-            local rawWaypoints = path:GetWaypoints()
-            local route = {}
-            for index, waypoint in ipairs(rawWaypoints) do
-                local point = waypoint.Position
-                if (point - origin).Magnitude > 3 then
-                    route[#route + 1] = {Position = point, Action = waypoint.Action, Index = index}
-                end
-            end
-            if #route > 0 then
-                local endpointGap = (route[#route].Position - destination).Magnitude
-                if endpointGap <= 16 then
-                    if endpointGap > 2 then
-                        route[#route + 1] = {Position = destination, Action = Enum.PathWaypointAction.Walk}
-                    else
-                        route[#route].Position = destination
-                    end
-                    return route, "Pathfinding", directBlock.Instance.Name
-                end
-            end
-        end
+        if okSphere then hit = sphereResult end
+        if not hit then hit = workspace:Raycast(segmentOrigin, segmentDirection, rayParams) end
+        if hit then return hit end
+        travelled += step
+    end
+    return nil
+end
+
+-- Build an AIRBORNE route around collidable map parts for Natural Flight.
+-- This is not walking pathfinding: all waypoints stay in 3D space and are steered
+-- with the game's double-Space flight mode. It never disables collisions or noclips.
+local function buildNaturalFlightRoute(character, root, destination, rayParams)
+    local origin = root.Position
+    local firstHit = flightSweepRoute(origin, destination, root, rayParams)
+    if not firstHit then
+        return {{Position = destination, Action = Enum.PathWaypointAction.Walk}}, "FlightDirect", nil
     end
 
-    -- If the navmesh cannot form a path, try a small collision-checked detour
-    -- around the single BasePart that blocked the original straight route.
-    local blocker = directBlock.Instance
-    if blocker and blocker:IsA("BasePart") and blocker.CanCollide then
-        local margin = agentRadius + 4
-        local half = blocker.Size * 0.5
-        local localY = blocker.CFrame:PointToObjectSpace(Vector3.new(blocker.Position.X, origin.Y, blocker.Position.Z)).Y
+    local function positionKey(position)
+        return tostring(math.floor(position.X / 8 + 0.5)) .. ":"
+            .. tostring(math.floor(position.Y / 8 + 0.5)) .. ":"
+            .. tostring(math.floor(position.Z / 8 + 0.5))
+    end
+
+    local function candidatesAround(hit, fromPosition, toPosition)
         local candidates = {}
-        for _, sx in ipairs({-1, 1}) do
+        local seen = {}
+        local clearance = math.max(9, root.Size.Magnitude * 1.8 + 3)
+        local function add(position)
+            if typeof(position) ~= "Vector3" then return end
+            if (position - fromPosition).Magnitude < 5 then return end
+            if (position - toPosition).Magnitude < 5 then return end
+            if (position - fromPosition).Magnitude > 5000 then return end
+            local key = positionKey(position)
+            if not seen[key] then
+                seen[key] = true
+                candidates[#candidates + 1] = position
+            end
+        end
+
+        local blocker = hit.Instance
+        if blocker and blocker:IsA("BasePart") then
+            local half = blocker.Size * 0.5
+            local localFrom = blocker.CFrame:PointToObjectSpace(fromPosition)
+            local localTo = blocker.CFrame:PointToObjectSpace(toPosition)
+            local mid = (localFrom + localTo) * 0.5
+            local cx = math.clamp(mid.X, -half.X, half.X)
+            local cy = math.clamp(mid.Y, -half.Y, half.Y)
+            local cz = math.clamp(mid.Z, -half.Z, half.Z)
+
+            -- Go around each side of the part, including its upper corners.
+            for _, sx in ipairs({-1, 1}) do
+                add(blocker.CFrame:PointToWorldSpace(Vector3.new(sx * (half.X + clearance), cy, cz)))
+                for _, sz in ipairs({-1, 1}) do
+                    add(blocker.CFrame:PointToWorldSpace(Vector3.new(
+                        sx * (half.X + clearance), cy, sz * (half.Z + clearance)
+                    )))
+                    add(blocker.CFrame:PointToWorldSpace(Vector3.new(
+                        sx * (half.X + clearance), half.Y + clearance, sz * (half.Z + clearance)
+                    )))
+                end
+            end
             for _, sz in ipairs({-1, 1}) do
-                candidates[#candidates + 1] = blocker.CFrame:PointToWorldSpace(Vector3.new(
-                    sx * (half.X + margin), localY, sz * (half.Z + margin)
-                ))
+                add(blocker.CFrame:PointToWorldSpace(Vector3.new(cx, cy, sz * (half.Z + clearance))))
+                add(blocker.CFrame:PointToWorldSpace(Vector3.new(cx, half.Y + clearance, sz * (half.Z + clearance))))
+            end
+            add(blocker.CFrame:PointToWorldSpace(Vector3.new(cx, half.Y + clearance, cz)))
+            add(blocker.CFrame:PointToWorldSpace(Vector3.new(cx, -half.Y - clearance, cz)))
+        else
+            -- Terrain or non-BasePart geometry: create 3D detours around the hit surface.
+            local direction = toPosition - fromPosition
+            local side = direction:Cross(Vector3.yAxis)
+            if side.Magnitude < 0.1 then side = direction:Cross(Vector3.xAxis) end
+            if side.Magnitude < 0.1 then side = Vector3.xAxis else side = side.Unit end
+            local hitPosition = hit.Position
+            local normal = hit.Normal.Magnitude > 0.1 and hit.Normal.Unit or Vector3.yAxis
+            add(hitPosition + normal * clearance)
+            add(hitPosition + Vector3.yAxis * clearance * 2)
+            add(hitPosition + Vector3.yAxis * clearance * 3 + side * clearance)
+            add(hitPosition + Vector3.yAxis * clearance * 3 - side * clearance)
+            add(hitPosition + side * clearance * 2)
+            add(hitPosition - side * clearance * 2)
+        end
+        return candidates
+    end
+
+    -- Bounded best-first search over clear 3D flight segments. Each edge is checked
+    -- with collision-aware raycasts; no walking waypoints are used.
+    local frontier = {{Position = origin, Points = {}, Cost = 0}}
+    local bestCost = {[positionKey(origin)] = 0}
+    local expanded = 0
+    local maxExpanded = 90
+    local firstBlockerName = firstHit.Instance and firstHit.Instance.Name or "map geometry"
+
+    while #frontier > 0 and expanded < maxExpanded do
+        local bestIndex, bestScore = 1, math.huge
+        for index, node in ipairs(frontier) do
+            local score = node.Cost + (destination - node.Position).Magnitude
+            if score < bestScore then
+                bestScore = score
+                bestIndex = index
             end
         end
-        for _, sx in ipairs({-1, 1}) do
-            candidates[#candidates + 1] = blocker.CFrame:PointToWorldSpace(Vector3.new(sx * (half.X + margin), localY, 0))
+        local node = table.remove(frontier, bestIndex)
+        expanded += 1
+
+        local hit = flightSweepRoute(node.Position, destination, root, rayParams)
+        if not hit then
+            local route = {}
+            for _, point in ipairs(node.Points) do
+                route[#route + 1] = {Position = point, Action = Enum.PathWaypointAction.Walk}
+            end
+            route[#route + 1] = {Position = destination, Action = Enum.PathWaypointAction.Walk}
+            return route, (#node.Points > 0 and "FlightDetour" or "FlightDirect"), firstBlockerName
         end
-        for _, sz in ipairs({-1, 1}) do
-            candidates[#candidates + 1] = blocker.CFrame:PointToWorldSpace(Vector3.new(0, localY, sz * (half.Z + margin)))
-        end
-        local bestPoint, bestLength = nil, math.huge
+
+        local candidates = candidatesAround(hit, node.Position, destination)
+        local travelDirection = destination - node.Position
+        local directionUnit = travelDirection.Magnitude > 0.1 and travelDirection.Unit or Vector3.zero
         for _, candidate in ipairs(candidates) do
-            local firstHit = raycastRoute(origin, candidate, rayParams)
-            local secondHit = raycastRoute(candidate, destination, rayParams)
-            if not firstHit and not secondHit then
-                local length = (candidate - origin).Magnitude + (destination - candidate).Magnitude
-                if length < bestLength then bestPoint, bestLength = candidate, length end
+            local legDistance = (candidate - node.Position).Magnitude
+            if legDistance >= 5 and not flightSweepRoute(node.Position, candidate, root, rayParams) then
+                local progress = (candidate - node.Position):Dot(directionUnit)
+                -- Allow side/top detours but heavily discourage repeatedly reversing course.
+                local reversePenalty = math.max(0, -progress) * 2.5
+                local newCost = node.Cost + legDistance + reversePenalty
+                local key = positionKey(candidate)
+                if bestCost[key] == nil or newCost < bestCost[key] then
+                    bestCost[key] = newCost
+                    local newPoints = table.clone(node.Points)
+                    newPoints[#newPoints + 1] = candidate
+                    frontier[#frontier + 1] = {
+                        Position = candidate,
+                        Points = newPoints,
+                        Cost = newCost,
+                    }
+                end
             end
-        end
-        if bestPoint then
-            return {
-                {Position = bestPoint, Action = Enum.PathWaypointAction.Walk},
-                {Position = destination, Action = Enum.PathWaypointAction.Walk},
-            }, "Detour", blocker.Name
         end
     end
 
-    return nil, "Blocked", directBlock.Instance and directBlock.Instance.Name or "unknown part"
+    -- Never report "route blocked" and abort a flight request. If geometry defeats
+    -- route planning, make a direct best-effort flight attempt; physical collisions
+    -- remain game-controlled and may still prevent passage through solid geometry.
+    return {{Position = destination, Action = Enum.PathWaypointAction.Walk}}, "FlightBestEffort", firstBlockerName
 end
 
 -- Natural-flight input helpers. The mode uses the game's own double-Space flight input,
@@ -823,11 +896,11 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     local rayParams = RaycastParams.new()
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.FilterDescendantsInstances = {character}
-    rayParams.IgnoreWater = false
+    rayParams.IgnoreWater = true
     pcall(function() rayParams.RespectCanCollide = true end)
 
     -- Mark planning as active so STOP (or a second click) can invalidate an in-progress
-    -- PathfindingService computation before any movement starts.
+    -- 3D flight-route planning before movement starts.
     ManualTweenState.Serial += 1
     local serial = ManualTweenState.Serial
     ManualTweenState.Active = true
@@ -835,32 +908,12 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     ManualTweenState.Mode = "Planning"
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = character, humanoid, root
 
-    statusTarget.Text = naturalFlightMode and "Preparing double-Space flight to the selected destination..." or "Checking a walkable route for Smooth Tween..."
+    statusTarget.Text = "Planning an airborne route to the selected destination..."
     statusTarget.TextColor3 = C.accent
 
-    -- FLIGHT MODE deliberately does not use PathfindingService: it takes off with
-    -- the game's double-Space mechanic, points the camera at the selected destination,
-    -- and holds W to fly directly there. Smooth Tween remains an optional fallback mode.
-    local route, routeMode, blockingName
-    if naturalFlightMode then
-        route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
-        routeMode = "FlightDirect"
-        blockingName = nil
-    else
-        route, routeMode, blockingName = buildTweenRoute(character, humanoid, root, destination, rayParams)
-        if not route then
-            if ManualTweenState.Serial == serial then
-                ManualTweenState.Active = false
-                ManualTweenState.Planning = false
-                ManualTweenState.Mode = nil
-                ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
-                if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
-            end
-            statusTarget.Text = "No safe walking route found around " .. tostring(blockingName) .. ". Turn NATURAL FLIGHT ON to fly directly, or choose a reachable destination."
-            statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-            return false
-        end
-    end
+    -- Flight-only movement: do not run walk-pathfinding or reject a destination
+    -- because a wall/part blocks the straight line. Plan 3D airborne detours instead.
+    local route, routeMode, blockingName = buildNaturalFlightRoute(character, root, destination, rayParams)
 
     if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
         return false
@@ -882,9 +935,15 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
         ManualTweenState.Mode = "NaturalFlight"
         NaturalFlightState.Active = true
         NaturalFlightState.Backend = backend
-        statusTarget.Text = "Natural Flight: double-Space takeoff starting..."
+        if routeMode == "FlightDetour" then
+            statusTarget.Text = "Flight route planned around " .. tostring(blockingName) .. ". Taking off..."
+        elseif routeMode == "FlightBestEffort" then
+            statusTarget.Text = "Obstacle route is complex; taking off and attempting direct flight to " .. area.Name .. "."
+        else
+            statusTarget.Text = "Natural Flight: double-Space takeoff starting..."
+        end
         statusTarget.TextColor3 = C.accent
-        pushLog("Natural Flight started: " .. area.Name .. " (direct flight route; no walking pathfinding).")
+        pushLog("Natural Flight started: " .. area.Name .. " (3D route mode: " .. tostring(routeMode) .. ").")
 
         task.spawn(function()
             local okRun, runError = xpcall(function()
@@ -938,6 +997,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                 local timeout = math.clamp(distance / 25 + #route * 3 + 25, 30, 600)
                 local bestDistance = (flightTargetPosition - root.Position).Magnitude
                 local lastProgressAt = os.clock()
+                local lastReplanAt = os.clock()
                 while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial do
                     if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
                         error("Character died or respawned during Natural Flight.")
@@ -956,8 +1016,25 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                     elseif pointDistance < bestDistance - 2 then
                         bestDistance = pointDistance
                         lastProgressAt = os.clock()
-                    elseif os.clock() - lastProgressAt > 14 then
-                        error("No flight progress detected. The game's flight controls may differ from double-Space + W.")
+                    elseif os.clock() - lastProgressAt > 3.5 and os.clock() - lastReplanAt > 2.5 then
+                        -- If actual flight physics bumps the avatar into geometry, rebuild
+                        -- the remaining 3D route from the current position and keep flying.
+                        lastReplanAt = os.clock()
+                        local replannedRoute, replanMode, replanBlocker = buildNaturalFlightRoute(character, root, destination, rayParams)
+                        if replannedRoute and #replannedRoute > 0 and replanMode == "FlightDetour" then
+                            route = replannedRoute
+                            waypointIndex = 1
+                            flightTargetPosition = route[waypointIndex].Position
+                            bestDistance = (flightTargetPosition - root.Position).Magnitude
+                            lastProgressAt = os.clock()
+                            statusTarget.Text = "Flight path adjusted around " .. tostring(replanBlocker) .. " • continuing..."
+                            statusTarget.TextColor3 = C.accent
+                            pushLog("Natural Flight rerouted around " .. tostring(replanBlocker) .. ".")
+                        elseif os.clock() - lastProgressAt > 45 then
+                            error("No clear airborne detour was found after repeated attempts. Solid collidable walls cannot be passed through without changing game collisions.")
+                        end
+                    elseif os.clock() - lastProgressAt > 45 then
+                        error("No flight progress detected. Check that the game's double-Space + W flight controls are active.")
                     end
                     task.wait(0.2)
                 end
@@ -1756,23 +1833,19 @@ local tweenSelectedButton = make("TextButton", {Position = UDim2.fromOffset(13, 
 round(tweenSelectedButton, 9)
 local stopSelectedButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, tweenControlsCard)
 round(stopSelectedButton, 9)
-local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.pillOn, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT MODE: ON  •  DOUBLE SPACE + W", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
+local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.pillOn, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT: LOCKED ON  •  DOUBLE SPACE + W", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
 round(naturalFlightToggleButton, 7)
-tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Natural Flight is ON: TWEEN will double-Space and fly toward the selected area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Flight-only mode is locked ON: TWEEN double-Spaces and flies to the selected area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+naturalFlightMode = true
+naturalFlightToggleButton.Text = "NATURAL FLIGHT: LOCKED ON  •  DOUBLE SPACE + W"
+naturalFlightToggleButton.BackgroundColor3 = C.pillOn
+naturalFlightToggleButton.TextColor3 = C.text
 naturalFlightToggleButton.Activated:Connect(function()
-    if ManualTweenState.Active then
-        tweenStatusLabel.Text = "Stop the current movement before changing its mode."
-        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
-        return
-    end
-    naturalFlightMode = not naturalFlightMode
-    naturalFlightToggleButton.Text = naturalFlightMode and "NATURAL FLIGHT MODE: ON  •  DOUBLE SPACE + W" or "NATURAL FLIGHT MODE: OFF  •  SMOOTH TWEEN"
-    naturalFlightToggleButton.BackgroundColor3 = naturalFlightMode and C.pillOn or C.btnIdle
-    naturalFlightToggleButton.TextColor3 = naturalFlightMode and C.text or C.sub
-    tweenStatusLabel.Text = naturalFlightMode and "Natural Flight selected. Double-Space takeoff, then camera aims at destination while W is held." or "Smooth Tween selected. This mode walks the route using TweenService."
-    tweenStatusLabel.TextColor3 = naturalFlightMode and C.accent or C.sub
+    naturalFlightMode = true
+    tweenStatusLabel.Text = "Flight-only movement is locked ON. Walking Tween and walk-pathfinding are disabled."
+    tweenStatusLabel.TextColor3 = C.accent
     if npcModeLabel and npcModeLabel.Parent then
-        npcModeLabel.Text = "Shared movement mode: " .. (naturalFlightMode and "NATURAL FLIGHT" or "SMOOTH TWEEN") .. " (set in TRAINING AREAS)."
+        npcModeLabel.Text = "Shared movement mode: NATURAL FLIGHT ONLY (walking disabled)."
     end
 end)
 tweenSelectedButton.Activated:Connect(function()
@@ -1855,7 +1928,7 @@ local npcTweenButton = make("TextButton", {Position = UDim2.fromOffset(13, 31), 
 round(npcTweenButton, 9)
 local npcStopButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, npcControlsCard)
 round(npcStopButton, 9)
-npcModeLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 12), BackgroundTransparency = 1, Text = "Shared movement mode: NATURAL FLIGHT (set in TRAINING AREAS).", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcControlsCard)
+npcModeLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 12), BackgroundTransparency = 1, Text = "Shared movement mode: NATURAL FLIGHT ONLY (walking disabled).", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcControlsCard)
 npcTweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 85), Size = UDim2.new(1, -26, 0, 30), BackgroundTransparency = 1, Text = "Ready. Select an NPC location, then press TWEEN.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, npcControlsCard)
 npcTweenButton.Activated:Connect(function()
     if startSelectedAreaTween then
@@ -2206,7 +2279,7 @@ local function restorePreviousPosition(targetPosition)
     pcall(function() rayParams.RespectCanCollide = true end)
     local obstruction = raycastRoute(origin, targetPosition, rayParams)
     if obstruction then
-        pushLog("Return skipped: the route is blocked by " .. obstruction.Instance.Name .. ".")
+        pushLog("Previous-position return skipped: direct return path is obstructed by " .. obstruction.Instance.Name .. ". Manual Training Areas/NPCs flight is separate.")
         ReturnState.Restoring = false
         return
     end
@@ -2240,7 +2313,7 @@ local function restorePreviousPosition(targetPosition)
             local newObstruction = raycastRoute(root.Position, targetPosition, rayParams)
             if newObstruction then
                 pcall(function() movement:Cancel() end)
-                pushLog("Return stopped: route became blocked by " .. tostring(newObstruction.Instance.Name) .. ".")
+                pushLog("Previous-position return stopped: its direct path became obstructed by " .. tostring(newObstruction.Instance.Name) .. ". Manual Training Areas/NPCs flight is separate.")
                 break
             end
         end
