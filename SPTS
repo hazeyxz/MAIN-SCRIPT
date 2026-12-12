@@ -10,7 +10,7 @@
 --// =====================================================================
 --// RYU Hub - Nearby Player / Auto Hop / Auto Rejoin / Return Position / Auto Invisibility
 --// Standalone minimal build using the ORIGINAL RYU Hub red/black UI style.
---// Only these features are included. No farming, weights, quests, shops, or BT recovery.
+--// Lightweight Nearby/Rejoin build with manual Training Areas/NPC flight, verified hotbar equip, and optional per-training weight support. No farming, quests, shops, or BT recovery.
 --// The radius visualization uses cyan Beam rings on a separate local carrier that follows the character.
 --// =====================================================================
 
@@ -172,6 +172,15 @@ local CONFIG = {
     AUTO_RETURN_POSITION = false, -- return after a server transfer only when the path and destination are clear
     AUTO_INVISIBLE = true,
     ESP_ENABLED = false,
+    AUTO_EQUIP_TRAINING_TOOLS = true,
+    WEIGHT_SUPPORT_FS = false,
+    WEIGHT_SUPPORT_BT = false,
+    WEIGHT_SUPPORT_PSY = false,
+    WEIGHT_SUPPORT_MS = false,
+    WEIGHT_SUPPORT_JF = false,
+    FIST_WEIGHT_NUMBER = 1,
+    BT_WEIGHT_NUMBER = 1,
+    LEG_WEIGHT_NUMBER = 1,
 }
 local CONFIG_FILE = "RYU_Nearby_Config_" .. tostring(player.UserId) .. ".json"
 local function fileExists(path)
@@ -196,6 +205,16 @@ local function loadConfig()
     if type(data.AUTO_REJOIN) == "boolean" then CONFIG.AUTO_REJOIN = data.AUTO_REJOIN end
     if type(data.AUTO_RETURN_POSITION) == "boolean" then CONFIG.AUTO_RETURN_POSITION = data.AUTO_RETURN_POSITION end
     if type(data.AUTO_INVISIBLE) == "boolean" then CONFIG.AUTO_INVISIBLE = data.AUTO_INVISIBLE end
+    if type(data.AUTO_EQUIP_TRAINING_TOOLS) == "boolean" then CONFIG.AUTO_EQUIP_TRAINING_TOOLS = data.AUTO_EQUIP_TRAINING_TOOLS end
+    for _, key in ipairs({"WEIGHT_SUPPORT_FS", "WEIGHT_SUPPORT_BT", "WEIGHT_SUPPORT_PSY", "WEIGHT_SUPPORT_MS", "WEIGHT_SUPPORT_JF"}) do
+        if type(data[key]) == "boolean" then CONFIG[key] = data[key] end
+    end
+    local fistLevel = tonumber(data.FIST_WEIGHT_NUMBER)
+    local btLevel = tonumber(data.BT_WEIGHT_NUMBER)
+    local legLevel = tonumber(data.LEG_WEIGHT_NUMBER)
+    if fistLevel then CONFIG.FIST_WEIGHT_NUMBER = math.clamp(math.floor(fistLevel), 1, 7) end
+    if btLevel then CONFIG.BT_WEIGHT_NUMBER = math.clamp(math.floor(btLevel), 1, 4) end
+    if legLevel then CONFIG.LEG_WEIGHT_NUMBER = math.clamp(math.floor(legLevel), 1, 9) end
     -- Player ESP deliberately does not restore from disk; it must be enabled manually each run.
     local radius = tonumber(data.AUTO_HOP_RADIUS)
     if radius then CONFIG.AUTO_HOP_RADIUS = math.clamp(math.floor(radius + 0.5), 25, 5000) end
@@ -391,7 +410,11 @@ local npcsNavButton = make("TextButton", {Position = UDim2.fromOffset(7, 120), S
 round(npcsNavButton, 10)
 local npcsNavMark = make("Frame", {Position = UDim2.fromOffset(7, 9), Size = UDim2.fromOffset(3, 18), BackgroundColor3 = C.accent, BorderSizePixel = 0, Visible = false}, npcsNavButton)
 round(npcsNavMark, 3)
-make("TextLabel", {Position = UDim2.fromOffset(12, 166), Size = UDim2.new(1, -24, 0, 170), BackgroundTransparency = 1, Text = "Nearby Player: detection, server hop, rejoin and invisibility.\n\nTRAINING AREAS: manually tween to a selected training destination.\n\nNPCS: manually tween to an NPC's configured standing position.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
+local weightsNavButton = make("TextButton", {Position = UDim2.fromOffset(7, 162), Size = UDim2.new(1, -14, 0, 36), BackgroundColor3 = C.navIdle, Text = "   ⚖   WEIGHTS", TextColor3 = C.sub, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, AutoButtonColor = false}, sidebar)
+round(weightsNavButton, 10)
+local weightsNavMark = make("Frame", {Position = UDim2.fromOffset(7, 9), Size = UDim2.fromOffset(3, 18), BackgroundColor3 = C.accent, BorderSizePixel = 0, Visible = false}, weightsNavButton)
+round(weightsNavMark, 3)
+make("TextLabel", {Position = UDim2.fromOffset(12, 208), Size = UDim2.new(1, -24, 0, 150), BackgroundTransparency = 1, Text = "Nearby Player: detection, server hop, rejoin and invisibility.\n\nTRAINING AREAS: fly to a selected training destination.\n\nNPCS: fly to the source-configured NPC standing position.\n\nWEIGHTS: per-training weight support and levels.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
 
 local rightPane = make("Frame", {Name = "RightPane", Position = UDim2.fromOffset(168, 52), Size = UDim2.new(1, -176, 1, -60), BackgroundTransparency = 1}, win)
 local nearbyPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "Nearby Player", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
@@ -412,10 +435,17 @@ local npcsContent = make("ScrollingFrame", {Name = "NPCsPageContent", Position =
 make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, npcsContent)
 make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, npcsContent)
 
+local weightsPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "WEIGHTS", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+local weightsPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Choose independent weight support for each training category", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+local weightsContent = make("ScrollingFrame", {Name = "WeightsPageContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, rightPane)
+make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, weightsContent)
+make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, weightsContent)
+
 local function switchPage(pageName)
     local showNearby = pageName == "nearby"
     local showTrainingAreas = pageName == "trainingAreas"
     local showNPCs = pageName == "npcs"
+    local showWeights = pageName == "weights"
 
     nearbyPageTitle.Visible = showNearby
     nearbyPageSubtitle.Visible = showNearby
@@ -426,6 +456,9 @@ local function switchPage(pageName)
     npcsPageTitle.Visible = showNPCs
     npcsPageSubtitle.Visible = showNPCs
     npcsContent.Visible = showNPCs
+    weightsPageTitle.Visible = showWeights
+    weightsPageSubtitle.Visible = showWeights
+    weightsContent.Visible = showWeights
 
     navButton.BackgroundColor3 = showNearby and C.navActive or C.navIdle
     navButton.TextColor3 = showNearby and C.text or C.sub
@@ -436,10 +469,14 @@ local function switchPage(pageName)
     npcsNavButton.BackgroundColor3 = showNPCs and C.navActive or C.navIdle
     npcsNavButton.TextColor3 = showNPCs and C.text or C.sub
     npcsNavMark.Visible = showNPCs
+    weightsNavButton.BackgroundColor3 = showWeights and C.navActive or C.navIdle
+    weightsNavButton.TextColor3 = showWeights and C.text or C.sub
+    weightsNavMark.Visible = showWeights
 end
 track(navButton.Activated:Connect(function() switchPage("nearby") end))
 track(trainingAreasNavButton.Activated:Connect(function() switchPage("trainingAreas") end))
 track(npcsNavButton.Activated:Connect(function() switchPage("npcs") end))
+track(weightsNavButton.Activated:Connect(function() switchPage("weights") end))
 
 local statusCard = make("Frame", {LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 78), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, content)
 round(statusCard, 14)
@@ -827,10 +864,267 @@ local function tapNaturalFlightKey(keyName)
     return true
 end
 
+-- Exact training-tool mappings grounded in the uploaded full RYU Hub source:
+-- FS: CONFIG.FS_TOOL_NAME = "Fist Training". PSY: CONFIG.PSY_TOOL_NAME = "Meditate", slot 3.
+-- The user's requested hotbar mapping is FS=1, BT=2, PSY=3. The source does not define
+-- a normal BT tool name, so slot 2 is verified by confirming that a Tool becomes equipped.
+local TRAINING_HOTBAR = {
+    FS = {Slot = 1, ExpectedTool = "Fist Training", Label = "Fist Training"},
+    BT = {Slot = 2, ExpectedTool = nil, Label = "BT hotbar tool"},
+    PSY = {Slot = 3, ExpectedTool = "Meditate", Label = "Meditate"},
+}
+
+local WEIGHT_RULES = {
+    FS = {EnabledKey = "WEIGHT_SUPPORT_FS", Request = "FistWeight_Request", LevelKey = "FIST_WEIGHT_NUMBER", Max = 7, Label = "Fist Weight", Tool = "Fist Training2"},
+    BT = {EnabledKey = "WEIGHT_SUPPORT_BT", Request = "BTWeight_Request", LevelKey = "BT_WEIGHT_NUMBER", Max = 4, Label = "BT Weight", Tool = "BTWeight"},
+    PSY = {EnabledKey = "WEIGHT_SUPPORT_PSY", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight (generic)"},
+    MS = {EnabledKey = "WEIGHT_SUPPORT_MS", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight"},
+    JF = {EnabledKey = "WEIGHT_SUPPORT_JF", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight"},
+}
+local appliedWeightState = {}
+local equipmentApplySerial = 0
+
+local function equipmentFlowValid(character, movementSerial, equipmentSerial)
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    return isCurrent() and player.Character == character and humanoid ~= nil and humanoid.Health > 0
+        and (movementSerial == nil or ManualTweenState.Serial == movementSerial)
+        and (equipmentSerial == nil or equipmentApplySerial == equipmentSerial)
+end
+
+local function getHeldTools(character)
+    local list = {}
+    if character then
+        for _, child in ipairs(character:GetChildren()) do
+            if child:IsA("Tool") then table.insert(list, child) end
+        end
+    end
+    return list
+end
+
+local function findToolInCharacterOrBackpack(character, toolName)
+    if not toolName then return nil end
+    if character then
+        local held = character:FindFirstChild(toolName)
+        if held and held:IsA("Tool") then return held end
+    end
+    local backpack = player:FindFirstChild("Backpack")
+    local stored = backpack and backpack:FindFirstChild(toolName)
+    if stored and stored:IsA("Tool") then return stored end
+    return nil
+end
+
+local function tapHotbarSlot(slot)
+    local keyNames = {[1] = "One", [2] = "Two", [3] = "Three"}
+    local virtualCodes = {[1] = 0x31, [2] = 0x32, [3] = 0x33}
+    local keyName = keyNames[slot]
+    local keyCode = keyName and Enum.KeyCode[keyName]
+    if not keyCode then return false end
+
+    local okService, virtualInput = pcall(function() return game:GetService("VirtualInputManager") end)
+    if okService and virtualInput and type(virtualInput.SendKeyEvent) == "function" then
+        local downOk = pcall(function() virtualInput:SendKeyEvent(true, keyCode, false, game) end)
+        task.wait(0.075)
+        local upOk = pcall(function() virtualInput:SendKeyEvent(false, keyCode, false, game) end)
+        if downOk and upOk then return true end
+        -- Try executor key-release if VIM accepted key-down but failed to release it.
+        local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease) or (type(_G.keyrelease) == "function" and _G.keyrelease)
+        if not upOk and type(keyUp) == "function" then pcall(keyUp, virtualCodes[slot]) end
+    end
+
+    local keyDown = (type(genv.keypress) == "function" and genv.keypress) or (type(_G.keypress) == "function" and _G.keypress)
+    local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease) or (type(_G.keyrelease) == "function" and _G.keyrelease)
+    if type(keyDown) == "function" and type(keyUp) == "function" then
+        local downOk = pcall(keyDown, virtualCodes[slot])
+        task.wait(0.075)
+        local upOk = pcall(keyUp, virtualCodes[slot])
+        return downOk and upOk
+    end
+    return false
+end
+
+local function equipBaseTrainingTool(category, character, movementSerial, equipmentSerial)
+    local mapping = TRAINING_HOTBAR[category]
+    if not mapping or not CONFIG.AUTO_EQUIP_TRAINING_TOOLS then
+        return true, mapping and "Automatic training-tool equip is OFF." or "No dedicated training hotbar tool is defined for this category."
+    end
+    character = character or player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not character or not equipmentFlowValid(character, movementSerial, equipmentSerial) or not humanoid then
+        return false, "Character is not ready for hotbar equipment."
+    end
+
+    local held = getHeldTools(character)
+    if mapping.ExpectedTool then
+        if #held == 1 and held[1].Name == mapping.ExpectedTool then
+            return true, "Verified " .. mapping.ExpectedTool .. " already equipped (slot " .. mapping.Slot .. ")."
+        end
+    elseif #held == 1 then
+        -- BT's normal tool name is not specified in the 12K-line reference source.
+        -- Do not claim a named match; press slot 2 and verify the active Tool afterward.
+    end
+
+    pcall(function() humanoid:UnequipTools() end)
+    task.wait(0.12)
+    local pressed = tapHotbarSlot(mapping.Slot)
+    if not pressed and not mapping.ExpectedTool then
+        return false, "Could not send hotbar slot 2. The reference source has no BT tool-name fallback, so equipment cannot be verified."
+    end
+    local deadline = os.clock() + 1.25
+    local equipped = nil
+    repeat
+        task.wait(0.08)
+        if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+            return false, "Equipment check cancelled because the character or movement changed."
+        end
+        held = getHeldTools(character)
+        if #held == 1 then
+            if not mapping.ExpectedTool or held[1].Name == mapping.ExpectedTool then
+                equipped = held[1]
+                break
+            end
+        end
+    until os.clock() >= deadline
+
+    -- The 12K-line source uses direct name lookup as a fallback for FS and PSY when
+    -- the hotbar slot is wrong/empty. Keep that exact fallback, then verify Parent.
+    local usedDirectFallback = false
+    if not equipped and mapping.ExpectedTool then
+        local fallback = findToolInCharacterOrBackpack(character, mapping.ExpectedTool)
+        if fallback then
+            local okEquip = pcall(function() humanoid:EquipTool(fallback) end)
+            if okEquip then
+                local verifyDeadline = os.clock() + 0.8
+                repeat
+                    task.wait(0.06)
+                    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                        return false, "Fallback equip cancelled because the character or movement changed."
+                    end
+                    if fallback.Parent == character then
+                        equipped = fallback
+                        usedDirectFallback = true
+                        break
+                    end
+                until os.clock() >= verifyDeadline
+            end
+        end
+    end
+
+    if not equipped then
+        local suffix = mapping.ExpectedTool and (" Expected " .. mapping.ExpectedTool .. ".") or " The source does not specify the normal BT tool name."
+        return false, "Slot " .. mapping.Slot .. " did not verify an equipped Tool." .. suffix .. (pressed and "" or " Hotbar input API unavailable; ")
+    end
+
+    if mapping.ExpectedTool then
+        if usedDirectFallback then
+            return true, "Verified " .. equipped.Name .. " via direct tool fallback; hotbar slot " .. mapping.Slot .. " did not equip it."
+        end
+        return true, "Verified " .. equipped.Name .. " equipped via hotbar slot " .. mapping.Slot .. "."
+    end
+    return true, "Verified slot 2 equipped " .. equipped.Name .. " (presence verified; source has no BT tool-name constant)."
+end
+
+local function applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
+    if not area or not area.Group then return true, "No training weight applies to this destination." end
+    local rule = WEIGHT_RULES[area.Group]
+    if not rule or CONFIG[rule.EnabledKey] ~= true then
+        return true, "Weight support OFF for " .. tostring(area.Group) .. "."
+    end
+    character = character or player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not character or not equipmentFlowValid(character, movementSerial, equipmentSerial) or not humanoid then
+        return false, "Cannot apply weight: character is not alive or this movement was cancelled."
+    end
+
+    local level = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
+    local weightTool = nil
+    if rule.Tool then
+        weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
+        if not weightTool then
+            return false, rule.Label .. " is ON, but the required tool " .. rule.Tool .. " is not in Character/Backpack. No weight request was sent."
+        end
+        if weightTool.Parent ~= character then
+            local okEquip, equipError = pcall(function() humanoid:EquipTool(weightTool) end)
+            if not okEquip then return false, "Could not equip " .. rule.Tool .. ": " .. tostring(equipError) end
+            local deadline = os.clock() + 1.2
+            repeat
+                task.wait(0.08)
+                if not equipmentFlowValid(character, movementSerial, equipmentSerial) then return false, "Weight equip cancelled because the character or movement changed." end
+            until weightTool.Parent == character or os.clock() >= deadline
+            if weightTool.Parent ~= character then return false, "Could not verify " .. rule.Tool .. " in hand. No weight request was sent." end
+        end
+    end
+
+    local previous = appliedWeightState[area.Group]
+    local alreadyApplied = previous and previous.Character == character and previous.Request == rule.Request and previous.Level == level
+    if alreadyApplied then
+        if not rule.Tool or (weightTool and weightTool.Parent == character) then
+            return true, rule.Label .. " " .. level .. " already active for " .. area.Group .. "."
+        end
+    end
+
+    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+        return false, "Weight request cancelled because the character or movement changed."
+    end
+    local remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
+    if not remote or not remote:IsA("RemoteEvent") then
+        return false, "ReplicatedStorage.RemoteEvent is unavailable; " .. rule.Label .. " was not requested."
+    end
+    local okFire, fireError = pcall(function()
+        remote:FireServer({rule.Request, level})
+    end)
+    if not okFire then return false, "Could not send " .. rule.Request .. ": " .. tostring(fireError) end
+    appliedWeightState[area.Group] = {Character = character, Request = rule.Request, Level = level}
+
+    local note = rule.Label .. " " .. level .. " request sent (tool verified where applicable; server acceptance is not confirmed by this client)."
+    if area.Group == "PSY" then
+        note = note .. " Note: the reference source has only a generic Leg Weight request; it does not document a PSY-specific weight bonus."
+    end
+    return true, note
+end
+
+local function equipTrainingToolsAfterArrival(area, character, movementSerial)
+    if not area or not area.Group then return true, "NPC destination: no training tool or weight applied." end
+    local group = area.Group
+    if group ~= "FS" and group ~= "BT" and group ~= "PSY" and group ~= "MS" and group ~= "JF" then
+        return true, "No training equipment mapping for " .. tostring(group) .. "."
+    end
+    equipmentApplySerial += 1
+    local equipmentSerial = equipmentApplySerial
+    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+        return false, "Equipment check cancelled because the character or movement changed."
+    end
+    local okTool, toolMessage = equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
+    if not okTool then return false, toolMessage end
+    local okWeight, weightMessage = applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
+    if not okWeight then return false, toolMessage .. " Weight: " .. weightMessage end
+    return true, toolMessage .. " " .. weightMessage
+end
+
+local function removeWeightToolForCategory(category, character)
+    local rule = WEIGHT_RULES[category]
+    if not rule then
+        return false, "No weight removal mapping is defined for " .. tostring(category) .. "."
+    end
+    if not rule.Tool then
+        return false, rule.Label .. " has no verified off-request in the reference source. Stop its automatic requests here, then remove any already-active Leg Weight using the game's Weight menu."
+    end
+    character = character or player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local heldTool = character and character:FindFirstChild(rule.Tool)
+    if heldTool and heldTool:IsA("Tool") and humanoid then
+        local okUnequip, why = pcall(function() humanoid:UnequipTools() end)
+        if not okUnequip then return false, "Could not put away " .. rule.Tool .. ": " .. tostring(why) end
+        task.wait(0.15)
+        if heldTool.Parent == character then return false, rule.Tool .. " is still equipped." end
+    end
+    return true, rule.Label .. " tool put away."
+end
+
 -- One-shot Auto Tween: moves only to the selected training coordinate; it never starts a farm.
 -- Direct routes are preferred; blocked routes are planned around collidable map geometry.
 stopSelectedAreaTween = function(message, quiet, requestedStatusLabel)
     ManualTweenState.Serial += 1
+    equipmentApplySerial += 1
     local activeTween = ManualTweenState.Tween
     ManualTweenState.Tween = nil
     ManualTweenState.Active = false
@@ -852,6 +1146,7 @@ genv.RYU_NEARBY_STOP_MOVEMENT = function()
 end
 
 startSelectedAreaTween = function(area, requestedStatusLabel)
+    equipmentApplySerial += 1
     local statusTarget = requestedStatusLabel or tweenStatusLabel
     if not statusTarget or not statusTarget.Parent then return false end
     if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then return false end
@@ -881,9 +1176,17 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     local destination = area.Position
     local distance = (destination - origin).Magnitude
     if distance <= 8 then
-        statusTarget.Text = "Already at or very near " .. area.Name .. "."
-        statusTarget.TextColor3 = Color3.fromRGB(120, 220, 155)
+        statusTarget.Text = "Already at or very near " .. area.Name .. ". Verifying training equipment..."
+        statusTarget.TextColor3 = C.accent
         activeMovementStatusLabel = nil
+        task.spawn(function()
+            local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character)
+            if isCurrent() and statusTarget.Parent and player.Character == character then
+                statusTarget.Text = (equipOk and "Already at " or "At destination, but equipment check failed: ") .. area.Name .. " • " .. equipMessage
+                statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
+                pushLog("Training equipment check: " .. equipMessage)
+            end
+        end)
         return true
     end
     if distance > 20000 then
@@ -1051,9 +1354,10 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                 if okRun and isCurrent() then
                     local finalRoot = getRoot(player.Character)
                     if finalRoot and (finalRoot.Position - destination).Magnitude <= 18 then
-                        statusTarget.Text = "Natural Flight arrived at " .. area.Name .. ". No farming was started."
-                        statusTarget.TextColor3 = Color3.fromRGB(120, 220, 155)
-                        pushLog("Natural Flight finished: " .. area.Name .. ".")
+                        local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
+                        statusTarget.Text = "Natural Flight arrived at " .. area.Name .. ". " .. equipMessage
+                        statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
+                        pushLog("Natural Flight finished: " .. area.Name .. ". Equipment: " .. equipMessage)
                     elseif isCurrent() then
                         statusTarget.Text = "Natural Flight stopped before reaching the destination."
                         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -1132,9 +1436,10 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
             if okRun and isCurrent() then
                 local finalRoot = getRoot(player.Character)
                 if finalRoot and (finalRoot.Position - destination).Magnitude <= 16 then
-                    statusTarget.Text = "Arrived at " .. area.Name .. ". No farming was started."
-                    statusTarget.TextColor3 = Color3.fromRGB(120, 220, 155)
-                    pushLog("Auto Tween finished: " .. area.Name .. ".")
+                    local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
+                    statusTarget.Text = "Arrived at " .. area.Name .. ". " .. equipMessage
+                    statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
+                    pushLog("Auto Tween finished: " .. area.Name .. ". Equipment: " .. equipMessage)
                 else
                     statusTarget.Text = "Tween ended, but the game corrected your position."
                     statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -1784,7 +2089,7 @@ local tweenInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 
 round(tweenInfoCard, 14)
 border(tweenInfoCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "MANUAL TRAINING AREA MOVEMENT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, tweenInfoCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select one destination, then press TWEEN. This does not start farming, equip tools, or activate training remotes.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select a destination, then press TWEEN. After arrival, the selected hotbar training tool is verified and optional WEIGHTS support is applied. No farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
 
 local areaSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 288), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(areaSelectCard, 14)
@@ -1939,6 +2244,130 @@ end)
 npcStopButton.Activated:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.", false, npcTweenStatusLabel) end
 end)
+
+-- WEIGHTS page: separate per-training toggles; remote names, tool names and level limits
+-- are copied from the user's 12K-line RYU Hub source. No background farming loop is added.
+local weightInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, weightsContent)
+round(weightInfoCard, 14)
+border(weightInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 8), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "PER-TRAINING WEIGHT SUPPORT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, weightInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 48), BackgroundTransparency = 1, Text = "Turn a training's weight support ON, set its level, then press TWEEN in TRAINING AREAS. FS uses Fist Weight (1-7), BT uses BT Weight (1-4), and PSY/MS/JF can request the generic Leg Weight (1-9). The source does not document a PSY-specific weight bonus.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightInfoCard)
+
+local weightRows = {}
+local weightsStatusLabel = nil
+local function getWeightRuleForRow(category)
+    return WEIGHT_RULES[category]
+end
+local function refreshWeightRows()
+    for _, record in ipairs(weightRows) do
+        local rule = getWeightRuleForRow(record.Category)
+        local level = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
+        record.LevelLabel.Text = string.format("LEVEL %d / %d", level, rule.Max)
+        local enabled = CONFIG[rule.EnabledKey] == true
+        record.ToggleButton.Text = enabled and "ON" or "OFF"
+        record.ToggleButton.BackgroundColor3 = enabled and C.pillOn or C.pillOff
+    end
+end
+
+local function applyWeightToCurrentAreaIfReady(category)
+    local selected = selectedTrainingArea
+    if not selected or selected.Group ~= category then return end
+    if ManualTweenState.Active or ManualTweenState.Planning then
+        if weightsStatusLabel then weightsStatusLabel.Text = "Movement is active. The changed setting will apply after the next successful arrival." end
+        return
+    end
+    local character = player.Character
+    local root = getRoot(character)
+    if not root or (root.Position - selected.Position).Magnitude > 24 then
+        if weightsStatusLabel then weightsStatusLabel.Text = "Saved. This weight setting applies after you arrive at the selected training area." end
+        return
+    end
+    task.spawn(function()
+        local ok, message
+        if CONFIG[WEIGHT_RULES[category].EnabledKey] then
+            ok, message = applyWeightSupportForArea(selected, character)
+        else
+            ok, message = removeWeightToolForCategory(category, character)
+            appliedWeightState[category] = nil
+            -- Restore the normal hotbar tool after turning off a tool-backed weight.
+            if ok then
+                local toolOk, toolMessage = equipBaseTrainingTool(category, character)
+                message = message .. " " .. toolMessage
+                if not toolOk then ok = false end
+            end
+            if category == "MS" or category == "JF" or category == "PSY" then
+                message = message .. " The source has no verified Leg Weight off-request; remove Leg Weight in the game's Weight menu if it remains active."
+            end
+        end
+        if weightsStatusLabel and weightsStatusLabel.Parent then
+            weightsStatusLabel.Text = (ok and "Weight status: " or "Weight status warning: ") .. tostring(message)
+            weightsStatusLabel.TextColor3 = ok and C.sub or Color3.fromRGB(255, 170, 90)
+        end
+        pushLog("Weight setting " .. category .. ": " .. tostring(message))
+    end)
+end
+
+local function makeWeightControlRow(order, category, symbol, title, description)
+    local rule = getWeightRuleForRow(category)
+    local row = make("Frame", {LayoutOrder = order, Size = UDim2.new(1, 0, 0, 66), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, weightsContent)
+    round(row, 12)
+    border(row)
+    make("TextLabel", {Position = UDim2.fromOffset(12, 7), Size = UDim2.fromOffset(22, 22), BackgroundTransparency = 1, Text = symbol, TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, row)
+    make("TextLabel", {Position = UDim2.fromOffset(40, 6), Size = UDim2.new(1, -166, 0, 17), BackgroundTransparency = 1, Text = title, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, row)
+    make("TextLabel", {Position = UDim2.fromOffset(40, 24), Size = UDim2.new(1, -166, 0, 34), BackgroundTransparency = 1, Text = description, TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, row)
+
+    local levelLabel = make("TextLabel", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 8), Size = UDim2.fromOffset(100, 13), BackgroundTransparency = 1, Text = "LEVEL 1 / " .. tostring(rule.Max), TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Right}, row)
+    local minus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -81, 0, 25), Size = UDim2.fromOffset(23, 22), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "−", TextColor3 = C.text, TextSize = 14, Font = Enum.Font.GothamBold}, row)
+    round(minus, 6)
+    local plus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -53, 0, 25), Size = UDim2.fromOffset(23, 22), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", TextColor3 = C.text, TextSize = 14, Font = Enum.Font.GothamBold}, row)
+    round(plus, 6)
+    local toggleButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 25), Size = UDim2.fromOffset(36, 22), BackgroundColor3 = C.pillOff, BorderSizePixel = 0, AutoButtonColor = false, Text = "OFF", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBlack}, row)
+    round(toggleButton, 7)
+
+    local function updateLevel(delta)
+        local current = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
+        CONFIG[rule.LevelKey] = math.clamp(current + delta, 1, rule.Max)
+        saveConfig()
+        refreshWeightRows()
+        applyWeightToCurrentAreaIfReady(category)
+    end
+    minus.Activated:Connect(function() updateLevel(-1) end)
+    plus.Activated:Connect(function() updateLevel(1) end)
+    toggleButton.Activated:Connect(function()
+        CONFIG[rule.EnabledKey] = not (CONFIG[rule.EnabledKey] == true)
+        saveConfig()
+        refreshWeightRows()
+        applyWeightToCurrentAreaIfReady(category)
+    end)
+    table.insert(weightRows, {Category = category, LevelLabel = levelLabel, ToggleButton = toggleButton})
+end
+
+makeWeightControlRow(2, "FS", "🏋", "FIST STRENGTH • FIST WEIGHT", "FistWeight_Request • level 1-7 • requires the Fist Training2 tool while active.")
+makeWeightControlRow(3, "BT", "⛓", "BODY TOUGHNESS • BT WEIGHT", "BTWeight_Request • level 1-4 • requires the BTWeight tool while active.")
+makeWeightControlRow(4, "PSY", "🧠", "PSYCHIC POWER • LEG WEIGHT", "EquipWeight_Request • level 1-9 • generic request only; no PSY-specific effect is documented in the source.")
+makeWeightControlRow(5, "MS", "🏃", "MOVEMENT SPEED • LEG WEIGHT", "EquipWeight_Request • level 1-9 • shares the Leg Weight level with PSY and JF.")
+makeWeightControlRow(6, "JF", "↟", "JUMP FORCE • LEG WEIGHT", "EquipWeight_Request • level 1-9 • shares the Leg Weight level with PSY and MS.")
+
+local weightToolCard = make("Frame", {LayoutOrder = 7, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, weightsContent)
+round(weightToolCard, 12)
+border(weightToolCard)
+make("TextLabel", {Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 0, 16), BackgroundTransparency = 1, Text = "TRAINING TOOL AUTO-EQUIP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, weightToolCard)
+make("TextLabel", {Position = UDim2.fromOffset(12, 27), Size = UDim2.new(1, -70, 0, 46), BackgroundTransparency = 1, Text = "ON: after arrival, FS presses 1 and verifies Fist Training; BT presses 2 and verifies a Tool is held (the source does not name BT's normal tool); PSY presses 3 and verifies Meditate.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightToolCard)
+local autoEquipToggle = make("TextButton", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(42, 23), BackgroundColor3 = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and C.pillOn or C.pillOff, BorderSizePixel = 0, AutoButtonColor = false, Text = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and "ON" or "OFF", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBlack}, weightToolCard)
+round(autoEquipToggle, 7)
+autoEquipToggle.Activated:Connect(function()
+    CONFIG.AUTO_EQUIP_TRAINING_TOOLS = not CONFIG.AUTO_EQUIP_TRAINING_TOOLS
+    autoEquipToggle.Text = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and "ON" or "OFF"
+    autoEquipToggle.BackgroundColor3 = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and C.pillOn or C.pillOff
+    saveConfig()
+    if weightsStatusLabel then weightsStatusLabel.Text = "Training tool auto-equip " .. (CONFIG.AUTO_EQUIP_TRAINING_TOOLS and "enabled; applies after the next TWEEN." or "disabled.") end
+end)
+
+local weightsStatusCard = make("Frame", {LayoutOrder = 8, Size = UDim2.new(1, 0, 0, 48), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, weightsContent)
+round(weightsStatusCard, 12)
+border(weightsStatusCard)
+weightsStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 0, 32), BackgroundTransparency = 1, Text = "Ready. Weight settings apply after you arrive at a selected training area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightsStatusCard)
+refreshWeightRows()
 
 -- Radius circle is visible by default, independently of whether Auto Hop is enabled.
 if player.Character then queuePreview(player.Character) end
