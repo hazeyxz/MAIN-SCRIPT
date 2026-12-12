@@ -18,6 +18,7 @@ local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
 local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
+local PathfindingService = game:GetService("PathfindingService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
@@ -27,9 +28,9 @@ local statusLog, Invis, startInvisibleWorker, setESPEnabled
 local startSelectedAreaTween, stopSelectedAreaTween
 local tweenStatusLabel, npcTweenStatusLabel, npcModeLabel, activeMovementStatusLabel
 local Hop, Rejoin
-local ManualTweenState = {Active = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil}
+local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
-local naturalFlightMode = false
+local naturalFlightMode = true
 local selectedTrainingArea = nil
 
 -- Single-instance cleanup: stop any movement/held flight key from the previous run first.
@@ -502,9 +503,8 @@ local function getLivingPosition(character)
     return root.Position
 end
 
--- Check long routes as multiple bounded raycasts instead of relying on one
--- potentially overlong Workspace:Raycast direction. The route remains straight;
--- this only makes the obstruction test cover the complete distance reliably.
+-- Raycast a route in bounded sections so long distances are checked safely.
+-- RespectCanCollide ignores decorative/query-only parts that cannot physically block travel.
 local function raycastRoute(fromPosition, toPosition, rayParams)
     local delta = toPosition - fromPosition
     local distance = delta.Magnitude
@@ -520,6 +520,97 @@ local function raycastRoute(fromPosition, toPosition, rayParams)
         travelled += step
     end
     return nil
+end
+
+-- Build a route that avoids collidable map geometry. Prefer the direct segment;
+-- when blocked, ask Roblox PathfindingService for walkable waypoints. No noclip,
+-- collision changes, or direct teleport fallback is used.
+local function buildTweenRoute(character, humanoid, root, destination, rayParams)
+    local origin = root.Position
+    local directBlock = raycastRoute(origin, destination, rayParams)
+    if not directBlock then
+        return {{Position = destination, Action = Enum.PathWaypointAction.Walk}}, "Direct", nil
+    end
+
+    local agentRadius = math.clamp(math.max(root.Size.X, root.Size.Z) * 0.5 + 0.35, 1.5, 3.5)
+    local agentHeight = math.clamp(humanoid.HipHeight + root.Size.Y + 1.5, 4.5, 8)
+    local path
+    local pathCreated = pcall(function()
+        path = PathfindingService:CreatePath({
+            AgentRadius = agentRadius,
+            AgentHeight = agentHeight,
+            AgentCanJump = true,
+            AgentCanClimb = true,
+            WaypointSpacing = 7,
+        })
+    end)
+
+    if pathCreated and path then
+        local computed = pcall(function()
+            path:ComputeAsync(origin, destination)
+        end)
+        if computed and path.Status == Enum.PathStatus.Success then
+            local rawWaypoints = path:GetWaypoints()
+            local route = {}
+            for index, waypoint in ipairs(rawWaypoints) do
+                local point = waypoint.Position
+                if (point - origin).Magnitude > 3 then
+                    route[#route + 1] = {Position = point, Action = waypoint.Action, Index = index}
+                end
+            end
+            if #route > 0 then
+                local endpointGap = (route[#route].Position - destination).Magnitude
+                if endpointGap <= 16 then
+                    if endpointGap > 2 then
+                        route[#route + 1] = {Position = destination, Action = Enum.PathWaypointAction.Walk}
+                    else
+                        route[#route].Position = destination
+                    end
+                    return route, "Pathfinding", directBlock.Instance.Name
+                end
+            end
+        end
+    end
+
+    -- If the navmesh cannot form a path, try a small collision-checked detour
+    -- around the single BasePart that blocked the original straight route.
+    local blocker = directBlock.Instance
+    if blocker and blocker:IsA("BasePart") and blocker.CanCollide then
+        local margin = agentRadius + 4
+        local half = blocker.Size * 0.5
+        local localY = blocker.CFrame:PointToObjectSpace(Vector3.new(blocker.Position.X, origin.Y, blocker.Position.Z)).Y
+        local candidates = {}
+        for _, sx in ipairs({-1, 1}) do
+            for _, sz in ipairs({-1, 1}) do
+                candidates[#candidates + 1] = blocker.CFrame:PointToWorldSpace(Vector3.new(
+                    sx * (half.X + margin), localY, sz * (half.Z + margin)
+                ))
+            end
+        end
+        for _, sx in ipairs({-1, 1}) do
+            candidates[#candidates + 1] = blocker.CFrame:PointToWorldSpace(Vector3.new(sx * (half.X + margin), localY, 0))
+        end
+        for _, sz in ipairs({-1, 1}) do
+            candidates[#candidates + 1] = blocker.CFrame:PointToWorldSpace(Vector3.new(0, localY, sz * (half.Z + margin)))
+        end
+        local bestPoint, bestLength = nil, math.huge
+        for _, candidate in ipairs(candidates) do
+            local firstHit = raycastRoute(origin, candidate, rayParams)
+            local secondHit = raycastRoute(candidate, destination, rayParams)
+            if not firstHit and not secondHit then
+                local length = (candidate - origin).Magnitude + (destination - candidate).Magnitude
+                if length < bestLength then bestPoint, bestLength = candidate, length end
+            end
+        end
+        if bestPoint then
+            return {
+                {Position = bestPoint, Action = Enum.PathWaypointAction.Walk},
+                {Position = destination, Action = Enum.PathWaypointAction.Walk},
+            }, "Detour", blocker.Name
+        end
+    end
+
+    return nil, "Blocked", directBlock.Instance and directBlock.Instance.Name or "unknown part"
 end
 
 -- Natural-flight input helpers. The mode uses the game's own double-Space flight input,
@@ -664,12 +755,13 @@ local function tapNaturalFlightKey(keyName)
 end
 
 -- One-shot Auto Tween: moves only to the selected training coordinate; it never starts a farm.
--- Direct routes are checked first; blocked routes are rejected instead of clipping through map geometry.
+-- Direct routes are preferred; blocked routes are planned around collidable map geometry.
 stopSelectedAreaTween = function(message, quiet, requestedStatusLabel)
     ManualTweenState.Serial += 1
     local activeTween = ManualTweenState.Tween
     ManualTweenState.Tween = nil
     ManualTweenState.Active = false
+    ManualTweenState.Planning = false
     ManualTweenState.Mode = nil
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
     if activeTween then pcall(function() activeTween:Cancel() end) end
@@ -714,16 +806,17 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     activeMovementStatusLabel = statusTarget
     local origin = root.Position
     local destination = area.Position
-    local offset = destination - origin
-    local distance = offset.Magnitude
+    local distance = (destination - origin).Magnitude
     if distance <= 8 then
         statusTarget.Text = "Already at or very near " .. area.Name .. "."
         statusTarget.TextColor3 = Color3.fromRGB(120, 220, 155)
+        activeMovementStatusLabel = nil
         return true
     end
     if distance > 20000 then
         statusTarget.Text = "Destination is too far away (20,000-stud safety limit)."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+        activeMovementStatusLabel = nil
         return false
     end
 
@@ -731,25 +824,58 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.FilterDescendantsInstances = {character}
     rayParams.IgnoreWater = false
-    local obstruction = raycastRoute(origin, destination, rayParams)
-    if obstruction then
-        statusTarget.Text = "Route blocked by " .. tostring(obstruction.Instance.Name) .. "; no movement started."
-        statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-        return false
-    end
+    pcall(function() rayParams.RespectCanCollide = true end)
 
+    -- Mark planning as active so STOP (or a second click) can invalidate an in-progress
+    -- PathfindingService computation before any movement starts.
     ManualTweenState.Serial += 1
     local serial = ManualTweenState.Serial
     ManualTweenState.Active = true
+    ManualTweenState.Planning = true
+    ManualTweenState.Mode = "Planning"
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = character, humanoid, root
+
+    statusTarget.Text = naturalFlightMode and "Preparing double-Space flight to the selected destination..." or "Checking a walkable route for Smooth Tween..."
+    statusTarget.TextColor3 = C.accent
+
+    -- FLIGHT MODE deliberately does not use PathfindingService: it takes off with
+    -- the game's double-Space mechanic, points the camera at the selected destination,
+    -- and holds W to fly directly there. Smooth Tween remains an optional fallback mode.
+    local route, routeMode, blockingName
+    if naturalFlightMode then
+        route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
+        routeMode = "FlightDirect"
+        blockingName = nil
+    else
+        route, routeMode, blockingName = buildTweenRoute(character, humanoid, root, destination, rayParams)
+        if not route then
+            if ManualTweenState.Serial == serial then
+                ManualTweenState.Active = false
+                ManualTweenState.Planning = false
+                ManualTweenState.Mode = nil
+                ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+                if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
+            end
+            statusTarget.Text = "No safe walking route found around " .. tostring(blockingName) .. ". Turn NATURAL FLIGHT ON to fly directly, or choose a reachable destination."
+            statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+            return false
+        end
+    end
+
+    if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
+        return false
+    end
+    ManualTweenState.Planning = false
 
     if naturalFlightMode then
         local backend = getNaturalFlightBackend()
         if not backend then
             ManualTweenState.Active = false
+            ManualTweenState.Planning = false
             ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
             ManualTweenState.Mode = nil
-            statusTarget.Text = "Natural Flight unavailable: this executor has no keyboard-input support. Turn this mode OFF to use Smooth Tween."
+            activeMovementStatusLabel = nil
+            statusTarget.Text = "Natural Flight unavailable: this executor has no keyboard-input support. Enable key input support to fly."
             statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
             return false
         end
@@ -758,15 +884,13 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
         NaturalFlightState.Backend = backend
         statusTarget.Text = "Natural Flight: double-Space takeoff starting..."
         statusTarget.TextColor3 = C.accent
-        pushLog("Natural Flight started: " .. area.Name .. ".")
+        pushLog("Natural Flight started: " .. area.Name .. " (direct flight route; no walking pathfinding).")
 
         task.spawn(function()
             local okRun, runError = xpcall(function()
-                -- Start from the ground so the two simulated taps always mean jump, then mid-air flight.
                 if humanoid.FloorMaterial == Enum.Material.Air then
                     error("Start Natural Flight while standing on the ground; it performs both Space taps itself.")
                 end
-                -- First Space jump, then wait until the avatar is genuinely airborne before the second tap.
                 if not tapNaturalFlightKey("Space") then error("Could not send the first Space input.") end
                 local airborneDeadline = os.clock() + 1.8
                 local airborne = false
@@ -780,23 +904,25 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                     end
                     task.wait(0.04)
                 end
-                if not airborne then error("Takeoff was not detected. Try the in-game double-Space flight once manually, then retry.") end
+                if not airborne then error("Takeoff was not detected. Check that double-Space flight works manually in this game.") end
                 if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then return end
                 if not tapNaturalFlightKey("Space") then error("Could not send the second Space input.") end
                 task.wait(0.4)
-
                 if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then return end
+
                 local camera = workspace.CurrentCamera
                 if not camera then error("Camera is unavailable.") end
                 NaturalFlightState.Camera = camera
                 NaturalFlightState.CameraRotation = camera.CFrame - camera.CFrame.Position
+                local waypointIndex = 1
+                local flightTargetPosition = route[waypointIndex].Position
 
                 NaturalFlightState.AimConnection = RunService.RenderStepped:Connect(function()
                     if not NaturalFlightState.Active or not isCurrent() or ManualTweenState.Serial ~= serial then return end
                     local currentCamera = workspace.CurrentCamera
                     local currentRoot = getRoot(player.Character)
                     if not currentCamera or not currentRoot then return end
-                    local aim = destination - currentRoot.Position
+                    local aim = flightTargetPosition - currentRoot.Position
                     if aim.Magnitude > 1 then
                         local direction = aim.Unit
                         local up = math.abs(direction:Dot(Vector3.yAxis)) > 0.985 and Vector3.zAxis or Vector3.yAxis
@@ -805,32 +931,33 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                 end)
 
                 if not sendNaturalFlightKey("W", true) then error("Could not hold W for forward flight.") end
-                statusTarget.Text = "Natural Flight active • camera aiming + W steering to " .. area.Name .. "."
+                statusTarget.Text = "Natural Flight active • steering through " .. tostring(#route) .. " route point(s) to " .. area.Name .. "."
                 statusTarget.TextColor3 = C.accent
 
                 local startedAt = os.clock()
-                local timeout = math.clamp(distance / 25 + 25, 30, 420)
-                local bestDistance = (destination - root.Position).Magnitude
+                local timeout = math.clamp(distance / 25 + #route * 3 + 25, 30, 600)
+                local bestDistance = (flightTargetPosition - root.Position).Magnitude
                 local lastProgressAt = os.clock()
                 while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial do
                     if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
                         error("Character died or respawned during Natural Flight.")
                     end
-                    local remaining = destination - root.Position
-                    local remainingDistance = remaining.Magnitude
-                    if remainingDistance <= 14 then break end
                     if os.clock() - startedAt > timeout then error("Natural Flight timed out before reaching the destination.") end
-                    if remainingDistance < bestDistance - 2 then
-                        bestDistance = remainingDistance
+
+                    local remainingToPoint = flightTargetPosition - root.Position
+                    local pointDistance = remainingToPoint.Magnitude
+                    local tolerance = waypointIndex >= #route and 14 or 11
+                    if pointDistance <= tolerance then
+                        if waypointIndex >= #route then break end
+                        waypointIndex += 1
+                        flightTargetPosition = route[waypointIndex].Position
+                        bestDistance = (flightTargetPosition - root.Position).Magnitude
                         lastProgressAt = os.clock()
-                    elseif os.clock() - lastProgressAt > 12 then
-                        error("No flight progress detected. The game's flight controls may differ from the expected double-Space + W behavior.")
-                    end
-                    if remainingDistance > 3 then
-                        local blocked = raycastRoute(root.Position, destination, rayParams)
-                        if blocked then
-                            error("Flight route blocked by " .. tostring(blocked.Instance.Name) .. "; stopped without noclip.")
-                        end
+                    elseif pointDistance < bestDistance - 2 then
+                        bestDistance = pointDistance
+                        lastProgressAt = os.clock()
+                    elseif os.clock() - lastProgressAt > 14 then
+                        error("No flight progress detected. The game's flight controls may differ from double-Space + W.")
                     end
                     task.wait(0.2)
                 end
@@ -840,6 +967,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                 if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
                 releaseNaturalFlightControls(true)
                 ManualTweenState.Active = false
+                ManualTweenState.Planning = false
                 ManualTweenState.Mode = nil
                 ManualTweenState.Tween = nil
                 ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
@@ -866,44 +994,65 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     end
 
     ManualTweenState.Mode = "SmoothTween"
-    local duration = math.clamp(distance / 65, 1.5, 300)
-    local targetCFrame = CFrame.new(destination) * root.CFrame.Rotation
-    local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
-    ManualTweenState.Tween = movement
-    statusTarget.Text = "Tweening to " .. area.Name .. " • " .. math.floor(distance) .. " studs."
+    local routeDescription = "Direct route clear"
+    if routeMode == "Pathfinding" then
+        routeDescription = "Following obstacle-safe path"
+    elseif routeMode == "Detour" then
+        routeDescription = "Following collision-checked detour"
+    elseif routeMode == "FlightDirect" then
+        routeDescription = "Following direct flight route"
+    end
+    statusTarget.Text = routeDescription .. " to " .. area.Name .. " (" .. tostring(#route) .. " segment(s))."
     statusTarget.TextColor3 = C.accent
-    pushLog("Auto Tween started: " .. area.Name .. ".")
-    movement:Play()
+    pushLog("Auto Tween started: " .. area.Name .. " via " .. tostring(routeMode) .. ".")
 
     task.spawn(function()
-        while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial
-            and movement.PlaybackState == Enum.PlaybackState.Playing do
-            if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
-                pcall(function() movement:Cancel() end)
-                break
-            end
-            -- Recheck the remaining direct route so new map obstructions are not ignored.
-            local currentPosition = root.Position
-            local remaining = destination - currentPosition
-            if remaining.Magnitude > 2 then
-                local blocked = raycastRoute(currentPosition, destination, rayParams)
-                if blocked then
-                    pcall(function() movement:Cancel() end)
-                    statusTarget.Text = "Tween stopped: route became blocked by " .. tostring(blocked.Instance.Name) .. "."
-                    statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-                    break
+        local okRun, runError = xpcall(function()
+            for index, waypoint in ipairs(route) do
+                if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
+                    error("Movement cancelled by user or replaced.")
+                end
+                if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
+                    error("Character died or respawned during movement.")
+                end
+                if waypoint.Action == Enum.PathWaypointAction.Jump then
+                    humanoid.Jump = true
+                    task.wait(0.12)
+                end
+                local targetPosition = waypoint.Position
+                local segmentDistance = (targetPosition - root.Position).Magnitude
+                if segmentDistance > 1.5 then
+                    local duration = math.clamp(segmentDistance / 65, 0.35, 180)
+                    local targetCFrame = CFrame.new(targetPosition) * root.CFrame.Rotation
+                    local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
+                    ManualTweenState.Tween = movement
+                    statusTarget.Text = "Tweening to " .. area.Name .. " • waypoint " .. tostring(index) .. "/" .. tostring(#route) .. "."
+                    movement:Play()
+                    local playbackState = movement.Completed:Wait()
+                    if playbackState ~= Enum.PlaybackState.Completed then
+                        error("Tween cancelled or interrupted at waypoint " .. tostring(index) .. ".")
+                    end
+                    if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
+                        error("Movement cancelled by user or replaced.")
+                    end
+                    if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
+                        error("Character died or respawned during movement.")
+                    end
+                    if (root.Position - targetPosition).Magnitude > 10 then
+                        error("Character was corrected away from waypoint " .. tostring(index) .. ".")
+                    end
                 end
             end
-            task.wait(0.35)
-        end
-        local completed = movement.PlaybackState == Enum.PlaybackState.Completed
+        end, debug.traceback)
+
         if ManualTweenState.Serial == serial then
             if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
             ManualTweenState.Tween = nil
             ManualTweenState.Active = false
+            ManualTweenState.Planning = false
             ManualTweenState.Mode = nil
             ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
-            if completed and isCurrent() then
+            if okRun and isCurrent() then
                 local finalRoot = getRoot(player.Character)
                 if finalRoot and (finalRoot.Position - destination).Magnitude <= 16 then
                     statusTarget.Text = "Arrived at " .. area.Name .. ". No farming was started."
@@ -913,14 +1062,18 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
                     statusTarget.Text = "Tween ended, but the game corrected your position."
                     statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
                 end
-            elseif isCurrent() and not statusTarget.Text:find("blocked", 1, true) then
-                statusTarget.Text = "Tween cancelled or interrupted."
-                statusTarget.TextColor3 = C.sub
+            elseif isCurrent() then
+                local message = tostring(runError)
+                local shortMessage = string.match(message, "([^\n]+)") or message
+                statusTarget.Text = "Tween stopped: " .. string.sub(shortMessage, 1, 120)
+                statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+                pushLog("Auto Tween stopped: " .. string.sub(shortMessage, 1, 120))
             end
         end
     end)
     return true
 end
+
 local friendCache = {}
 local function isFriend(other)
     if not CONFIG.AUTO_HOP_IGNORE_FRIENDS then return false end
@@ -1603,9 +1756,9 @@ local tweenSelectedButton = make("TextButton", {Position = UDim2.fromOffset(13, 
 round(tweenSelectedButton, 9)
 local stopSelectedButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, tweenControlsCard)
 round(stopSelectedButton, 9)
-local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT MODE: OFF  •  DOUBLE SPACE + W", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
+local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.pillOn, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT MODE: ON  •  DOUBLE SPACE + W", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
 round(naturalFlightToggleButton, 7)
-tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Smooth Tween mode selected.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Natural Flight is ON: TWEEN will double-Space and fly toward the selected area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
 naturalFlightToggleButton.Activated:Connect(function()
     if ManualTweenState.Active then
         tweenStatusLabel.Text = "Stop the current movement before changing its mode."
@@ -1613,10 +1766,10 @@ naturalFlightToggleButton.Activated:Connect(function()
         return
     end
     naturalFlightMode = not naturalFlightMode
-    naturalFlightToggleButton.Text = naturalFlightMode and "NATURAL FLIGHT MODE: ON  •  DOUBLE SPACE + W" or "NATURAL FLIGHT MODE: OFF  •  DOUBLE SPACE + W"
+    naturalFlightToggleButton.Text = naturalFlightMode and "NATURAL FLIGHT MODE: ON  •  DOUBLE SPACE + W" or "NATURAL FLIGHT MODE: OFF  •  SMOOTH TWEEN"
     naturalFlightToggleButton.BackgroundColor3 = naturalFlightMode and C.pillOn or C.btnIdle
     naturalFlightToggleButton.TextColor3 = naturalFlightMode and C.text or C.sub
-    tweenStatusLabel.Text = naturalFlightMode and "Natural Flight selected. Camera aims at destination while W is held." or "Smooth Tween mode selected."
+    tweenStatusLabel.Text = naturalFlightMode and "Natural Flight selected. Double-Space takeoff, then camera aims at destination while W is held." or "Smooth Tween selected. This mode walks the route using TweenService."
     tweenStatusLabel.TextColor3 = naturalFlightMode and C.accent or C.sub
     if npcModeLabel and npcModeLabel.Parent then
         npcModeLabel.Text = "Shared movement mode: " .. (naturalFlightMode and "NATURAL FLIGHT" or "SMOOTH TWEEN") .. " (set in TRAINING AREAS)."
@@ -1702,7 +1855,7 @@ local npcTweenButton = make("TextButton", {Position = UDim2.fromOffset(13, 31), 
 round(npcTweenButton, 9)
 local npcStopButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, npcControlsCard)
 round(npcStopButton, 9)
-npcModeLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 12), BackgroundTransparency = 1, Text = "Shared movement mode: SMOOTH TWEEN (set in TRAINING AREAS).", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcControlsCard)
+npcModeLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 12), BackgroundTransparency = 1, Text = "Shared movement mode: NATURAL FLIGHT (set in TRAINING AREAS).", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcControlsCard)
 npcTweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 85), Size = UDim2.new(1, -26, 0, 30), BackgroundTransparency = 1, Text = "Ready. Select an NPC location, then press TWEEN.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, npcControlsCard)
 npcTweenButton.Activated:Connect(function()
     if startSelectedAreaTween then
@@ -2050,6 +2203,7 @@ local function restorePreviousPosition(targetPosition)
     rayParams.FilterType = Enum.RaycastFilterType.Exclude
     rayParams.FilterDescendantsInstances = {character}
     rayParams.IgnoreWater = false
+    pcall(function() rayParams.RespectCanCollide = true end)
     local obstruction = raycastRoute(origin, targetPosition, rayParams)
     if obstruction then
         pushLog("Return skipped: the route is blocked by " .. obstruction.Instance.Name .. ".")
