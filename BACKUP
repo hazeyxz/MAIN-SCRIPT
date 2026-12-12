@@ -92,6 +92,9 @@ local CONFIG = {
 	AUTO_FARM_MS          = false, -- Movement Speed (fires Add_MS_Request)
 	AUTO_FARM_JF          = false, -- Jump Force (fires Add_JF_Request)
 	AUTO_BEST_AREA        = false, -- Auto Farm Stats moves up to better areas as your stat grows
+	-- BT low-health retreat: saved positions are captured from safe places by the user or auto-detected spawn/safe-zone parts.
+	BT_REST_SPOTS          = {}, -- up to 3 Vector3 positions; saved in the per-user config
+	BT_REST_MIN_PLAYER_DISTANCE = 2000, -- horizontal studs from the nearest other player; radar range itself is undocumented
 	-- Auto Sath Quest picks the best stat spot you qualify for. Spots whose name has no number need a value here:
 	QUEST_SPOT_TIERS      = { Stone = 100, Crystal = 100e3 },
 	-- Where Movement Speed / Jump Force are trained (Auto Train tweens here once)
@@ -240,22 +243,19 @@ local CONFIG = {
 	SPHERE_EFFECT_WINDOW      = 1.5,         -- only objects created this many seconds after a punch are touched
 
 
-	-- Death Training spots (Body Toughness). Per spot:
-	--   Min = strength needed to survive one tick there  -> Death Training sends you there to die
-	--   AFK = strength needed to never die there          -> Death Training waits here between deaths
-	--   Req = the recommended strength (informational)
-	--   Game = the in-game name of the area
-	-- NOTE: the numbers below are PLACEHOLDERS (Min = 10% of the area, AFK/Req = the area itself).
-	--       Replace them with the owner's real Min / AFK / Req values.
+	-- BT training thresholds based on the current SPTS wiki.
+	-- Min = 1/20 of the area requirement (BT gain can start, but damage is heavy).
+	-- AFK = approximate tested no-damage threshold; armor/chain can change the result.
+	-- High-area AFK thresholds are approximate; gear and chains can change the safe value.
 	DEATH_TRAIN_SPOTS     = {
-		["100 BT"]  = { Game = "Ice Pool",      Min = 40,     AFK = 300,    Req = 100 },
-		["10K BT"]  = { Game = "Fire Pool",     Min = 500,    AFK = 35e3,   Req = 10e3 },
-		["100K BT"] = { Game = "Iceberg",       Min = 5e3,    AFK = 360e3,  Req = 100e3 },
-		["1M BT"]   = { Game = "Tornado",       Min = 50e3,   AFK = 3.6e6,  Req = 1e6 },
-		["10M BT"]  = { Game = "Volcano",       Min = 500e3,  AFK = 38e6,   Req = 10e6 },
-		["1B BT"]   = { Game = "Green Fire",    Min = 50e6,   AFK = 3.8e9,  Req = 1e9 },
-		["100B BT"] = { Game = "Green BT Pool", Min = 5e9,    AFK = 380e9,  Req = 100e9 },
-		["10T BT"]  = { Game = "Red BT Pool",   Min = 500e9,  AFK = 38e12,  Req = 10e12 },
+		["100 BT"]  = { Game = "Ice Bath",      Min = 5,      AFK = 400,    Req = 100 },
+		["10K BT"]  = { Game = "Fire Bath",     Min = 500,    AFK = 40e3,   Req = 10e3 },
+		["100K BT"] = { Game = "Iceberg",       Min = 5e3,    AFK = 400e3,  Req = 100e3 },
+		["1M BT"]   = { Game = "Tornado",       Min = 50e3,   AFK = 4e6,    Req = 1e6 },
+		["10M BT"]  = { Game = "Volcano",       Min = 500e3,  AFK = 40e6,   Req = 10e6 },
+		["1B BT"]   = { Game = "Hell Fire Pit", Min = 50e6,   AFK = 4e9,    Req = 1e9 },
+		["100B BT"] = { Game = "Green Acid Pool", Min = 5e9, AFK = 400e9, Req = 100e9 },
+		["10T BT"]  = { Game = "Red Acid Pool", Min = 500e9, AFK = 40e12, Req = 10e12 },
 	},
 
 	-- Nearby-player auto server hop
@@ -2055,6 +2055,33 @@ local function applySelectedStat(shouldTravel)
 	if not opt then return end
 	-- Only picking an area (farm OFF): no travel and no tool, nothing is equipped just by selecting.
 	if not (shouldTravel and statFarmEnabled) then return end
+	-- Preserve the position we started from as an initial BT rest candidate, but never
+	-- capture a configured BT training spot as a retreat destination. The recovery
+	-- worker validates candidate health after arriving before it relies on the point.
+	if opt.Category == "BT" and type(CONFIG.BT_REST_SPOTS) == "table" and #CONFIG.BT_REST_SPOTS < 3 then
+		local char = player.Character
+		local root = char and char:FindFirstChild("HumanoidRootPart")
+		if root then
+			local candidate = root.Position
+			local nearBTSpot = false
+			for _, btOption in ipairs(CONFIG.STAT_OPTIONS) do
+				if btOption.Category == "BT" and (candidate - btOption.Position).Magnitude < 100 then
+					nearBTSpot = true
+					break
+				end
+			end
+			local duplicate = false
+			for _, savedPosition in ipairs(CONFIG.BT_REST_SPOTS) do
+				if typeof(savedPosition) == "Vector3" and (savedPosition - candidate).Magnitude < 20 then
+					duplicate = true
+					break
+				end
+			end
+			if not nearBTSpot and not duplicate then
+				CONFIG.BT_REST_SPOTS[#CONFIG.BT_REST_SPOTS + 1] = candidate
+			end
+		end
+	end
 	QUEST_API.statReady = false
 	local arrived = TRAVEL.moveTo(opt.Position)
 	QUEST_API.statReady = arrived == true
@@ -2252,6 +2279,11 @@ local function hookCharacterDeath(char)
 	local function onDeath()
 		if handled or not isCurrent() then return end
 		handled = true
+		local diedDuringBTRecovery = QUEST_API.btRecoveryActive == true
+		local skipBTRecoveryReturn = false
+		if diedDuringBTRecovery then
+			QUEST_API.btRecoveryRespawnPending = true
+		end
 		QUEST_API.statReady = false -- nothing is equipped / farmed until the next trip has landed
 		QUEST_API.npcReady = false
 		-- Persist active farm/toggle state at the death event instead of waiting for the next autosave tick.
@@ -2271,8 +2303,14 @@ local function hookCharacterDeath(char)
 
 		if statFarmEnabled then
 			local opt = getSelectedStatOption()
-			deathPos = opt.Position
 			label = opt.SpotName
+			if diedDuringBTRecovery and opt.Category == "BT" then
+				-- Do not send a freshly respawned character straight back into the damaging area.
+				skipBTRecoveryReturn = true
+				deathPos = nil
+			else
+				deathPos = opt.Position
+			end
 			if opt.Category == "FS" then
 				toolName = CONFIG.FS_TOOL_NAME
 			elseif opt.Category == "PSY" then
@@ -2284,7 +2322,9 @@ local function hookCharacterDeath(char)
 				label = getSelectedNpcSpot().Name
 			end
 		end
-		deathPos = deathPos or lastGrindPosition
+		if not skipBTRecoveryReturn then
+			deathPos = deathPos or lastGrindPosition
+		end
 
 		if CONFIG.RETURN_ON_RESPAWN and deathPos then
 			pendingRespawnReturn = {
@@ -2319,6 +2359,10 @@ end
 
 genv.RYU_HUB_TRACK_CONNECTION(player.CharacterAdded:Connect(function(char)
 	if not isCurrent() then return end
+	local resumeBTRecovery = QUEST_API.btRecoveryRespawnPending == true
+	QUEST_API.btRecoveryRespawnPending = false
+	if QUEST_API.cancelBTRecovery then QUEST_API.cancelBTRecovery("character respawned") end
+	QUEST_API.btRecoveryActive = resumeBTRecovery
 	QUEST_API.statReady = false
 	QUEST_API.npcReady = false
 	cachedTargetModel = nil
@@ -2341,7 +2385,7 @@ genv.RYU_HUB_TRACK_CONNECTION(player.CharacterAdded:Connect(function(char)
 
 	local info = pendingRespawnReturn
 	pendingRespawnReturn = nil
-	if not info and not DT.enabled and (statFarmEnabled or npcFarmEnabled) then
+	if not info and not resumeBTRecovery and not DT.enabled and (statFarmEnabled or npcFarmEnabled) then
 		-- the death handler did not save a return (setting off / missed): build it from the selected farm
 		if statFarmEnabled and not npcFarmEnabled then
 			local opt = getSelectedStatOption()
@@ -2353,7 +2397,33 @@ genv.RYU_HUB_TRACK_CONNECTION(player.CharacterAdded:Connect(function(char)
 			info = { Position = spot.Position + CONFIG.SPOT_OFFSET, ToolName = lastGrindToolName, Label = spot.Name }
 		end
 	end
-	if info and hrp and (CONFIG.RETURN_ON_RESPAWN or statFarmEnabled or npcFarmEnabled) then
+	if resumeBTRecovery then
+		local started = false
+		if hrp and statFarmEnabled and not npcFarmEnabled and not DT.enabled and QUEST_API.resumeBTRecoveryAfterRespawn then
+			local ok, result = pcall(QUEST_API.resumeBTRecoveryAfterRespawn, char)
+			started = ok and result == true
+		end
+		if not started then
+			local opt = getSelectedStatOption()
+			if hrp and statFarmEnabled and not npcFarmEnabled and not DT.enabled and opt and opt.Category == "BT" then
+				-- Fail closed: a failed BT recovery restart must never use the standard return path,
+				-- because that path would immediately send the new character into the damaging area.
+				QUEST_API.btRecoveryActive = true
+				QUEST_API.statReady = false
+				pushLog("BT recovery could not restart after respawn; safe movement lock retained. Switch Stat Farming OFF to cancel.")
+			else
+				QUEST_API.btRecoveryActive = false
+				if opt and hrp and statFarmEnabled and not npcFarmEnabled and not DT.enabled then
+					local tool = lastGrindToolName
+					if opt.Category == "FS" then tool = CONFIG.FS_TOOL_NAME elseif opt.Category == "PSY" then tool = CONFIG.PSY_TOOL_NAME end
+					info = { Position = opt.Position, ToolName = tool, Label = opt.SpotName }
+					QUEST_API.respawnReturn = true
+					returnToSpot(info)
+					QUEST_API.respawnReturn = false
+				end
+			end
+		end
+	elseif info and hrp and (CONFIG.RETURN_ON_RESPAWN or statFarmEnabled or npcFarmEnabled) then
 		QUEST_API.respawnReturn = true -- going back after a respawn: fire Invisibility on the way
 		returnToSpot(info)
 		QUEST_API.respawnReturn = false
@@ -2457,8 +2527,8 @@ local function collectConfig()
 		pos = lastSavedPosVec -- avoid rewriting the file for tiny movements
 	end
 	return {
-		Version = 8,
-		BuildId = "STATFARM-PERSISTENCE-RESUME-20261207-02",
+		Version = 9,
+		BuildId = "BT-LOW-HP-AUTO-RETREAT-PLAYER-AWARE-20261209-02",
 		StatFarmState = statFarmEnabled,
 		ConfigScalars = collectConfigScalars(),
 		AUTO_RESPAWN = CONFIG.AUTO_RESPAWN,
@@ -2503,6 +2573,16 @@ local function collectConfig()
 		HOP_IF_PLAYERS = CONFIG.HOP_IF_PLAYERS,
 		AUTO_REJOIN = CONFIG.AUTO_REJOIN,
 		DtReqPct = DT.reqPct,
+		BT_RestDistance = CONFIG.BT_REST_MIN_PLAYER_DISTANCE,
+		BT_RestSpots = (function()
+			local points = {}
+			for _, position in ipairs(CONFIG.BT_REST_SPOTS or {}) do
+				if typeof(position) == "Vector3" then
+					points[#points + 1] = { position.X, position.Y, position.Z }
+				end
+			end
+			return points
+		end)(),
 		DtEnd = DT.endName,
 		NpcFarm = npcFarmEnabled,
 		StatFarm = statFarmEnabled,
@@ -2746,6 +2826,21 @@ local function loadConfig()
 		if v then return math.clamp(v, lo, hi) end
 		return current
 	end
+	CONFIG.BT_REST_MIN_PLAYER_DISTANCE = math.floor(num("BT_RestDistance", 300, 10000, CONFIG.BT_REST_MIN_PLAYER_DISTANCE) + 0.5)
+	local loadedBTRestSpots = {}
+	if type(data.BT_RestSpots) == "table" then
+		for _, point in ipairs(data.BT_RestSpots) do
+			if #loadedBTRestSpots >= 3 then break end
+			if type(point) == "table" then
+				local x, y, z = tonumber(point[1]), tonumber(point[2]), tonumber(point[3])
+				if x and y and z and x == x and y == y and z == z
+					and math.abs(x) < 100000 and math.abs(y) < 100000 and math.abs(z) < 100000 and y > -150 then
+					loadedBTRestSpots[#loadedBTRestSpots + 1] = Vector3.new(x, y, z)
+				end
+			end
+		end
+	end
+	CONFIG.BT_REST_SPOTS = loadedBTRestSpots
 	CONFIG.LEG_WEIGHT_NUMBER = math.floor(num("LEG_WEIGHT_NUMBER", 1, 9, CONFIG.LEG_WEIGHT_NUMBER))
 	CONFIG.BT_WEIGHT_NUMBER = math.floor(num("BT_WEIGHT_NUMBER", 1, 4, CONFIG.BT_WEIGHT_NUMBER))
 	CONFIG.NPC_INSTANT_TP = false -- saved instant-TP settings are intentionally ignored
@@ -2882,7 +2977,7 @@ if configLoaded then
 else
 	pushLog("Config not loaded: " .. tostring(CONFIG_LOAD_DIAGNOSTIC))
 end
-pushLog("Build ID: " .. "STATFARM-PERSISTENCE-RESUME-20261207-02")
+pushLog("Build ID: " .. "BT-LOW-HP-AUTO-RETREAT-PLAYER-AWARE-20261209-02")
 
 -- Save before manual resets / character replacement (Humanoid.Died is not guaranteed first).
 genv.RYU_HUB_TRACK_CONNECTION(player.CharacterRemoving:Connect(function()
@@ -4628,20 +4723,20 @@ makeActionRow(
 	"TWEEN ONLY", nil
 )
 
--- Adjustable NPC travel pace. Slider is isolated to avoid increasing main-chunk locals.
+-- Adjustable NPC travel pace. Keep UI references in one state table to conserve main-chunk locals.
 do
-	local minSpeed, maxSpeed = 20, 120
-	local row = makeInstance("Frame", {
+	local speedUi = { minSpeed = 20, maxSpeed = 120, step = 5, dragging = false }
+	speedUi.row = makeInstance("Frame", {
 		LayoutOrder = 12,
 		Size = UDim2.new(1, 0, 0, 76),
 		BackgroundColor3 = C.card,
 		BackgroundTransparency = 0.25,
 		BorderSizePixel = 0,
 	}, farmPage)
-	round(row, 16)
-	border(row)
-	makeBadge(row, "↗", C.accent)
-	local title = makeInstance("TextLabel", {
+	round(speedUi.row, 16)
+	border(speedUi.row)
+	makeBadge(speedUi.row, "↗", C.accent)
+	speedUi.title = makeInstance("TextLabel", {
 		Position = UDim2.fromOffset(52, 7),
 		Size = UDim2.new(1, -132, 0, 18),
 		BackgroundTransparency = 1,
@@ -4650,8 +4745,8 @@ do
 		TextSize = 13,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, row)
-	local valueLabel = makeInstance("TextLabel", {
+	}, speedUi.row)
+	speedUi.valueLabel = makeInstance("TextLabel", {
 		AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, -12, 0, 7),
 		Size = UDim2.fromOffset(72, 18),
@@ -4660,64 +4755,67 @@ do
 		TextSize = 11,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Right,
-	}, row)
-	local track = makeInstance("TextButton", {
+	}, speedUi.row)
+	speedUi.track = makeInstance("TextButton", {
 		Position = UDim2.new(0, 52, 0, 43),
 		Size = UDim2.new(1, -68, 0, 12),
 		BackgroundColor3 = C.cardAlt,
 		AutoButtonColor = false,
 		Text = "",
-	}, row)
-	round(track, 8)
-	local fill = makeInstance("Frame", {
+	}, speedUi.row)
+	round(speedUi.track, 8)
+	speedUi.fill = makeInstance("Frame", {
 		Size = UDim2.new(0, 0, 1, 0),
 		BackgroundColor3 = C.accent,
 		BorderSizePixel = 0,
-	}, track)
-	round(fill, 8)
-	local knob = makeInstance("Frame", {
+	}, speedUi.track)
+	round(speedUi.fill, 8)
+	speedUi.knob = makeInstance("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
 		Position = UDim2.new(0.45, 0, 0.5, 0),
 		Size = UDim2.fromOffset(18, 18),
 		BackgroundColor3 = C.text,
 		BorderSizePixel = 0,
-	}, track)
-	sphere(knob)
-	local dragging = false
-	local speedStep = 5
-	local function setSpeed(value, silent)
-		local speed = math.clamp(math.floor(((value - minSpeed) / speedStep) + 0.5) * speedStep + minSpeed, minSpeed, maxSpeed)
+	}, speedUi.track)
+	sphere(speedUi.knob)
+
+	speedUi.setSpeed = function(value, silent)
+		local speed = math.clamp(
+			math.floor(((value - speedUi.minSpeed) / speedUi.step) + 0.5) * speedUi.step + speedUi.minSpeed,
+			speedUi.minSpeed,
+			speedUi.maxSpeed
+		)
 		CONFIG.NPC_TWEEN_SPEED = speed
-		local alpha = (speed - minSpeed) / (maxSpeed - minSpeed)
-		fill.Size = UDim2.new(alpha, 0, 1, 0)
-		knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-		valueLabel.Text = tostring(speed) .. " studs/s"
-		if not silent and QUEST_API.syncTweenSpeed then QUEST_API.syncTweenSpeed(speed, setSpeed) end
+		local alpha = (speed - speedUi.minSpeed) / (speedUi.maxSpeed - speedUi.minSpeed)
+		speedUi.fill.Size = UDim2.new(alpha, 0, 1, 0)
+		speedUi.knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+		speedUi.valueLabel.Text = tostring(speed) .. " studs/s"
+		if not silent and QUEST_API.syncTweenSpeed then QUEST_API.syncTweenSpeed(speed, speedUi.setSpeed) end
 	end
-	table.insert(QUEST_API.tweenSpeedSetters, setSpeed)
-	local function updateFromX(x)
-		local width = math.max(1, track.AbsoluteSize.X)
-		local alpha = math.clamp((x - track.AbsolutePosition.X) / width, 0, 1)
-		setSpeed(minSpeed + alpha * (maxSpeed - minSpeed))
+	table.insert(QUEST_API.tweenSpeedSetters, speedUi.setSpeed)
+	speedUi.updateFromX = function(x)
+		local width = math.max(1, speedUi.track.AbsoluteSize.X)
+		local alpha = math.clamp((x - speedUi.track.AbsolutePosition.X) / width, 0, 1)
+		speedUi.setSpeed(speedUi.minSpeed + alpha * (speedUi.maxSpeed - speedUi.minSpeed))
 	end
-	track.InputBegan:Connect(function(input)
+	speedUi.track.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			updateFromX(input.Position.X)
+			speedUi.dragging = true
+			speedUi.updateFromX(input.Position.X)
 		end
 	end)
 	genv.RYU_HUB_TRACK_CONNECTION(UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			updateFromX(input.Position.X)
+		if speedUi.dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			speedUi.updateFromX(input.Position.X)
 		end
 	end))
 	genv.RYU_HUB_TRACK_CONNECTION(UserInputService.InputEnded:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
-			dragging = false
+		if speedUi.dragging and (input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch) then
+			speedUi.dragging = false
 			saveConfigIfAuto()
 		end
 	end))
-	setSpeed(CONFIG.NPC_TWEEN_SPEED or 65)
+	speedUi.setSpeed(CONFIG.NPC_TWEEN_SPEED or 65)
 end
 
 makeActionRow(
@@ -4804,6 +4902,7 @@ makeActionRow(farmPage, 10, "↗", "NPC Travel [RISKY]",
 
 QUEST_API.setNpcFarm = function(on)
 	npcFarmEnabled = on == true
+	if npcFarmEnabled and QUEST_API.cancelBTRecovery then QUEST_API.cancelBTRecovery("NPC Farming enabled") end
 	if npcFarmEnabled and DT.enabled and DT.setEnabled then
 		DT.setEnabled(false, true)
 	end
@@ -4909,7 +5008,7 @@ local statStatusLbl = makeInstance("TextLabel", {
 	TextWrapped = true,
 }, statControlRow)
 
-local statFarmToggleBtn = makeInstance("TextButton", {
+QUEST_API.statFarmToggleBtn = makeInstance("TextButton", {
 	AnchorPoint = Vector2.new(1, 0.5),
 	Position = UDim2.new(1, -12, 0.5, 0),
 	Size = UDim2.fromOffset(40, 20),
@@ -4920,8 +5019,8 @@ local statFarmToggleBtn = makeInstance("TextButton", {
 	TextSize = 11,
 	Font = Enum.Font.GothamBold,
 }, statControlRow)
-sphere(statFarmToggleBtn)
-border(statFarmToggleBtn)
+sphere(QUEST_API.statFarmToggleBtn)
+border(QUEST_API.statFarmToggleBtn)
 
 QUEST_API.statDropdownRow, QUEST_API.setStatDropdown = makeSearchDropdownRow(
 	statsPage,
@@ -4932,6 +5031,7 @@ QUEST_API.statDropdownRow, QUEST_API.setStatDropdown = makeSearchDropdownRow(
 	function() return CONFIG.STAT_OPTIONS end,
 	selectedStatIndex,
 	function(idx, opt)
+		if QUEST_API.cancelBTRecovery then QUEST_API.cancelBTRecovery("BT target changed") end
 		selectedStatIndex = idx
 		statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
 		-- Save the selected area before applySelectedStat can yield during its TweenService trip.
@@ -4946,35 +5046,39 @@ makeActionRow(statsPage, 6, "↗", "Stat Travel",
 	"TWEEN ONLY", nil
 )
 
--- Shared stat/NPC Tween speed slider. Maximum is deliberately capped for slower travel.
+-- Shared stat/NPC Tween speed slider. Keep UI references in one table to conserve main-chunk locals.
 do
-	local MIN_SPEED, MAX_SPEED, STEP = 20, 120, 5
-	local SPAN = MAX_SPEED - MIN_SPEED
-	local function currentSpeed()
-		return math.clamp(math.floor(((tonumber(CONFIG.NPC_TWEEN_SPEED) or 65) - MIN_SPEED) / STEP + 0.5) * STEP + MIN_SPEED, MIN_SPEED, MAX_SPEED)
+	QUEST_API.statTweenUi = { minSpeed = 20, maxSpeed = 120, step = 5, span = 100, dragging = false }
+	QUEST_API.statTweenUi.currentSpeed = function()
+		return math.clamp(
+			math.floor(((tonumber(CONFIG.NPC_TWEEN_SPEED) or 65) - QUEST_API.statTweenUi.minSpeed) / QUEST_API.statTweenUi.step + 0.5)
+				* QUEST_API.statTweenUi.step + QUEST_API.statTweenUi.minSpeed,
+			QUEST_API.statTweenUi.minSpeed,
+			QUEST_API.statTweenUi.maxSpeed
+		)
 	end
-	CONFIG.NPC_TWEEN_SPEED = currentSpeed()
+	CONFIG.NPC_TWEEN_SPEED = QUEST_API.statTweenUi.currentSpeed()
 
-	local card = makeInstance("Frame", {
+	QUEST_API.statTweenUi.card = makeInstance("Frame", {
 		LayoutOrder = 6,
 		Size = UDim2.new(1, 0, 0, 64),
 		BackgroundColor3 = C.card,
 		BackgroundTransparency = 0.25,
 		BorderSizePixel = 0,
 	}, statsPage)
-	round(card, 16)
-	border(card)
+	round(QUEST_API.statTweenUi.card, 16)
+	border(QUEST_API.statTweenUi.card)
 
-	local label = makeInstance("TextLabel", {
+	QUEST_API.statTweenUi.label = makeInstance("TextLabel", {
 		Position = UDim2.fromOffset(14, 8),
 		Size = UDim2.new(1, -28, 0, 16),
 		BackgroundTransparency = 1,
-		Text = "Stat Tween Speed: " .. currentSpeed() .. " studs/sec",
+		Text = "Stat Tween Speed: " .. QUEST_API.statTweenUi.currentSpeed() .. " studs/sec",
 		TextColor3 = C.text,
 		TextSize = 12,
 		Font = Enum.Font.GothamBold,
 		TextXAlignment = Enum.TextXAlignment.Left,
-	}, card)
+	}, QUEST_API.statTweenUi.card)
 
 	makeInstance("TextLabel", {
 		Position = UDim2.fromOffset(14, 24),
@@ -4986,81 +5090,84 @@ do
 		Font = Enum.Font.Gotham,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		TextTruncate = Enum.TextTruncate.AtEnd,
-	}, card)
+	}, QUEST_API.statTweenUi.card)
 
-	local track = makeInstance("Frame", {
+	QUEST_API.statTweenUi.track = makeInstance("Frame", {
 		Position = UDim2.fromOffset(14, 46),
 		Size = UDim2.new(1, -28, 0, 8),
 		BackgroundColor3 = C.cardAlt,
 		BorderSizePixel = 0,
-	}, card)
-	round(track, 8)
-	local fill = makeInstance("Frame", {
-		Size = UDim2.new((currentSpeed() - MIN_SPEED) / SPAN, 0, 1, 0),
+	}, QUEST_API.statTweenUi.card)
+	round(QUEST_API.statTweenUi.track, 8)
+	QUEST_API.statTweenUi.fill = makeInstance("Frame", {
+		Size = UDim2.new((QUEST_API.statTweenUi.currentSpeed() - QUEST_API.statTweenUi.minSpeed) / QUEST_API.statTweenUi.span, 0, 1, 0),
 		BackgroundColor3 = C.accent,
 		BorderSizePixel = 0,
-	}, track)
-	round(fill, 8)
-	local knob = makeInstance("Frame", {
+	}, QUEST_API.statTweenUi.track)
+	round(QUEST_API.statTweenUi.fill, 8)
+	QUEST_API.statTweenUi.knob = makeInstance("Frame", {
 		AnchorPoint = Vector2.new(0.5, 0.5),
-		Position = UDim2.new((currentSpeed() - MIN_SPEED) / SPAN, 0, 0.5, 0),
+		Position = UDim2.new((QUEST_API.statTweenUi.currentSpeed() - QUEST_API.statTweenUi.minSpeed) / QUEST_API.statTweenUi.span, 0, 0.5, 0),
 		Size = UDim2.fromOffset(16, 16),
 		BackgroundColor3 = C.text,
 		BorderSizePixel = 0,
-	}, track)
-	sphere(knob)
+	}, QUEST_API.statTweenUi.track)
+	sphere(QUEST_API.statTweenUi.knob)
 
-	local dragging = false
-	local function setSpeed(value, silent)
-		local speed = math.clamp(math.floor(((value - MIN_SPEED) / STEP) + 0.5) * STEP + MIN_SPEED, MIN_SPEED, MAX_SPEED)
+	QUEST_API.statTweenUi.setSpeed = function(value, silent)
+		local speed = math.clamp(
+			math.floor(((value - QUEST_API.statTweenUi.minSpeed) / QUEST_API.statTweenUi.step) + 0.5) * QUEST_API.statTweenUi.step + QUEST_API.statTweenUi.minSpeed,
+			QUEST_API.statTweenUi.minSpeed,
+			QUEST_API.statTweenUi.maxSpeed
+		)
 		CONFIG.NPC_TWEEN_SPEED = speed
-		local alpha = (speed - MIN_SPEED) / SPAN
-		fill.Size = UDim2.new(alpha, 0, 1, 0)
-		knob.Position = UDim2.new(alpha, 0, 0.5, 0)
-		label.Text = "Stat Tween Speed: " .. speed .. " studs/sec"
-		label.TextColor3 = C.text
-		if not silent and QUEST_API.syncTweenSpeed then QUEST_API.syncTweenSpeed(speed, setSpeed) end
+		local alpha = (speed - QUEST_API.statTweenUi.minSpeed) / QUEST_API.statTweenUi.span
+		QUEST_API.statTweenUi.fill.Size = UDim2.new(alpha, 0, 1, 0)
+		QUEST_API.statTweenUi.knob.Position = UDim2.new(alpha, 0, 0.5, 0)
+		QUEST_API.statTweenUi.label.Text = "Stat Tween Speed: " .. speed .. " studs/sec"
+		QUEST_API.statTweenUi.label.TextColor3 = C.text
+		if not silent and QUEST_API.syncTweenSpeed then QUEST_API.syncTweenSpeed(speed, QUEST_API.statTweenUi.setSpeed) end
 	end
-	table.insert(QUEST_API.tweenSpeedSetters, setSpeed)
-	local function setFromX(x)
-		local alpha = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
-		setSpeed(MIN_SPEED + alpha * SPAN)
+	table.insert(QUEST_API.tweenSpeedSetters, QUEST_API.statTweenUi.setSpeed)
+	QUEST_API.statTweenUi.setFromX = function(x)
+		local alpha = math.clamp((x - QUEST_API.statTweenUi.track.AbsolutePosition.X) / math.max(1, QUEST_API.statTweenUi.track.AbsoluteSize.X), 0, 1)
+		QUEST_API.statTweenUi.setSpeed(QUEST_API.statTweenUi.minSpeed + alpha * QUEST_API.statTweenUi.span)
 	end
-	track.InputBegan:Connect(function(input)
+	QUEST_API.statTweenUi.track.InputBegan:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			dragging = true
-			setFromX(input.Position.X)
+			QUEST_API.statTweenUi.dragging = true
+			QUEST_API.statTweenUi.setFromX(input.Position.X)
 		end
 	end)
 	genv.RYU_HUB_TRACK_CONNECTION(UserInputService.InputChanged:Connect(function(input)
-		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
-			setFromX(input.Position.X)
+		if QUEST_API.statTweenUi.dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+			QUEST_API.statTweenUi.setFromX(input.Position.X)
 		end
 	end))
 	genv.RYU_HUB_TRACK_CONNECTION(UserInputService.InputEnded:Connect(function(input)
 		if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-			if dragging then
+			if QUEST_API.statTweenUi.dragging then
 				pushLog("Tween speed: " .. CONFIG.NPC_TWEEN_SPEED .. " studs/sec")
 				if CONFIG.AUTO_SAVE_ENABLED then saveConfig(true) end
 			end
-			dragging = false
+			QUEST_API.statTweenUi.dragging = false
 		end
 	end))
 end
 
 do
-	local _, recordBtn = makeActionRow(statsPage, 7, "⏺", "Record Door Path",
+	QUEST_API.recordDoorPathRow, QUEST_API.recordDoorPathBtn = makeActionRow(statsPage, 7, "⏺", "Record Door Path",
 		"For 1B BT, 100B BT or 10T BT: turn Auto Farm Stats OFF, select the area, press Record, walk through the door, then press Stop. Replays use TweenService waypoints only.",
 		"Record", nil)
-	recordBtn.MouseButton1Click:Connect(function()
+	QUEST_API.recordDoorPathBtn.MouseButton1Click:Connect(function()
 		local started = QUEST_API.toggleFlyPathRecord(function(on)
-			recordBtn.Text = on and "Stop" or "Record"
+			QUEST_API.recordDoorPathBtn.Text = on and "Stop" or "Record"
 		end)
-		if started == false then recordBtn.Text = "Record" end
+		if started == false then QUEST_API.recordDoorPathBtn.Text = "Record" end
 	end)
 end
 
-local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed",
+farmToggleSetters.FARM_MS = select(2, makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed",
 	"Farms Movement Speed while idle.",
 	CONFIG.AUTO_FARM_MS,
 	function(val)
@@ -5068,10 +5175,9 @@ local _, setFarmMS = makeToggleRow(statsPage, 4, "»", "Auto Farm Movement Speed
 		pushLog("Auto Farm Movement Speed: " .. (val and "ON" or "OFF"))
 		saveConfigIfAuto()
 	end
-)
-farmToggleSetters.FARM_MS = setFarmMS
+))
 
-local _, setFarmJF = makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force",
+farmToggleSetters.FARM_JF = select(2, makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force",
 	"Farms Jump Force while idle.",
 	CONFIG.AUTO_FARM_JF,
 	function(val)
@@ -5079,13 +5185,12 @@ local _, setFarmJF = makeToggleRow(statsPage, 5, "↑", "Auto Farm Jump Force",
 		pushLog("Auto Farm Jump Force: " .. (val and "ON" or "OFF"))
 		saveConfigIfAuto()
 	end
-)
-farmToggleSetters.FARM_JF = setFarmJF
+))
 
-do -- stat estimator gets its own scope
+(function() -- stat estimator gets its own function scope to stay under the Luau local-register limit
 
 --// A. STAT GAIN & TIME ESTIMATOR (FS, BT, PSY, MS, JF)
-local STAT_EST_MODES = {
+QUEST_API.STAT_EST_MODES = {
 	{ Name = "Auto-Detect Active Stat", Key = "AUTO" },
 	{ Name = "FS (Fist Strength)",      Key = "FS"   },
 	{ Name = "BT (Body Toughness)",     Key = "BT"   },
@@ -5094,13 +5199,12 @@ local STAT_EST_MODES = {
 	{ Name = "JF (Jump Force)",          Key = "JF"   },
 }
 
-local initialModeIdx = 1
-for i, m in ipairs(STAT_EST_MODES) do
-	if m.Key == statGoalMode then
-		initialModeIdx = i
-		break
+QUEST_API.initialModeIdx = (function()
+	for i, modeInfo in ipairs(QUEST_API.STAT_EST_MODES) do
+		if modeInfo.Key == statGoalMode then return i end
 	end
-end
+	return 1
+end)()
 
 makeSearchDropdownRow(
 	statsPage,
@@ -5108,8 +5212,8 @@ makeSearchDropdownRow(
 	"📊",
 	"Stat Estimator Target",
 	"Auto-detects whichever stat is gaining per tick, or lock to FS / BT / PSY.",
-	function() return STAT_EST_MODES end,
-	initialModeIdx,
+	function() return QUEST_API.STAT_EST_MODES end,
+	QUEST_API.initialModeIdx,
 	function(_, item)
 		if item and item.Key then
 			statGoalMode = item.Key
@@ -5285,7 +5389,7 @@ statManualBox.FocusLost:Connect(function(enter)
 	if enter then pushLog("Stat Manual Gain/Tick -> " .. tostring(statManualGainText)) end
 	saveConfigIfAuto()
 end)
-end -- close stat-estimator scope to release its local registers
+end)() -- close isolated stat-estimator function
 
 (function() -- isolate token estimator locals from the main chunk register limit
 
@@ -5522,16 +5626,17 @@ tokenGoalBox.FocusLost:Connect(function(enter)
 end)
 end)() -- close isolated token-estimator function
 
-DT.statBtn = statFarmToggleBtn
+DT.statBtn = QUEST_API.statFarmToggleBtn
 DT.statLbl = statStatusLbl
 
 QUEST_API.setStatFarm = function(on)
 	statFarmEnabled = on == true
+	if not statFarmEnabled and QUEST_API.cancelBTRecovery then QUEST_API.cancelBTRecovery("Stat Farming switched OFF") end
 	if statFarmEnabled and DT.enabled and DT.setEnabled then
 		DT.setEnabled(false, true)
 	end
-	statFarmToggleBtn.Text = statFarmEnabled and "ON" or "OFF"
-	tween(statFarmToggleBtn, TWEEN_FAST, { BackgroundColor3 = statFarmEnabled and C.pillOn or C.btnIdle })
+	QUEST_API.statFarmToggleBtn.Text = statFarmEnabled and "ON" or "OFF"
+	tween(QUEST_API.statFarmToggleBtn, TWEEN_FAST, { BackgroundColor3 = statFarmEnabled and C.pillOn or C.btnIdle })
 	local opt = getSelectedStatOption()
 	statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
 	pushLog("Auto Farm Stats: " .. (statFarmEnabled and "ON" or "OFF"))
@@ -5554,6 +5659,7 @@ end
 QUEST_API.selectStat = function(idx)
 	local opt = CONFIG.STAT_OPTIONS[idx]
 	if not opt then return end
+	if QUEST_API.cancelBTRecovery then QUEST_API.cancelBTRecovery("BT target changed") end
 	selectedStatIndex = idx
 	if QUEST_API.setStatDropdown then pcall(QUEST_API.setStatDropdown, idx) end
 	statStatusLbl.Text = opt.Name .. (statFarmEnabled and " (ON)" or " (OFF)")
@@ -5563,7 +5669,660 @@ QUEST_API.selectStat = function(idx)
 	pushLog("Stat Target -> " .. opt.Name)
 end
 
-local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area",
+--// BT LOW-HP AUTO RECOVERY [CAUTION]
+-- Retreats at 40% HP, picks the saved/auto-detected rest point with the greatest
+-- horizontal distance to the nearest other player, waits for full HP, then returns
+-- to the exact selected BT area using the shared TweenService helper.
+-- The game's radar range is not exposed by the current public wiki; the 2,000-stud
+-- distance is a configurable separation buffer, not a claim about an exact radar radius.
+(function()
+	local MAX_REST_SPOTS = 3
+	local RETREAT_HP_RATIO = 0.40
+	local FULL_HP_RATIO = 0.999
+	local ARRIVAL_TOLERANCE = 8
+	local REST_VALIDATION_SECONDS = 4.5
+	local RECOVERY_POLL = 0.15
+	local runSerial = 0
+	local running = false
+	local activeRestPoint = nil
+	local lastNoRestLog = 0
+	local lastRetargetLog = 0
+	local nextSaveSlot = (#(CONFIG.BT_REST_SPOTS or {}) >= MAX_REST_SPOTS) and 1 or (#(CONFIG.BT_REST_SPOTS or {}) + 1)
+	QUEST_API.btRecoveryActive = false
+
+	local function validPosition(position)
+		return typeof(position) == "Vector3" and position.X == position.X and position.Y == position.Y and position.Z == position.Z
+			and math.abs(position.X) < 100000 and math.abs(position.Y) < 100000 and math.abs(position.Z) < 100000 and position.Y > -150
+	end
+
+	local function isNearTrainingArea(position)
+		for _, option in ipairs(CONFIG.STAT_OPTIONS) do
+			if option.Category == "BT" and (position - option.Position).Magnitude < 100 then
+				return true
+			end
+		end
+		return false
+	end
+
+	-- XZ distance is used so vertical separation cannot falsely make someone look far away on a radar.
+	local function nearestPlayerDistance(position)
+		local nearest = math.huge
+		for _, other in ipairs(Players:GetPlayers()) do
+			if other ~= player then
+				local otherCharacter = other.Character
+				local otherHumanoid = otherCharacter and otherCharacter:FindFirstChildOfClass("Humanoid")
+				local otherRoot = otherCharacter and otherCharacter:FindFirstChild("HumanoidRootPart")
+				if otherRoot and (not otherHumanoid or otherHumanoid.Health > 0) then
+					local dx = otherRoot.Position.X - position.X
+					local dz = otherRoot.Position.Z - position.Z
+					local distance = math.sqrt(dx * dx + dz * dz)
+					if distance < nearest then nearest = distance end
+				end
+			end
+		end
+		return nearest
+	end
+
+	local cachedMapRestPoints = nil
+	local function collectRestPoints()
+		local points = {}
+		local function addPoint(position, name)
+			if not validPosition(position) or isNearTrainingArea(position) then return end
+			for _, existing in ipairs(points) do
+				if (existing.Position - position).Magnitude < 20 then return end
+			end
+			points[#points + 1] = {
+				Position = position,
+				Name = name or "Saved rest spot",
+				Key = string.format("%.1f|%.1f|%.1f", position.X, position.Y, position.Z),
+			}
+		end
+
+		for index, position in ipairs(CONFIG.BT_REST_SPOTS or {}) do
+			addPoint(position, "Saved rest spot " .. tostring(index))
+		end
+
+		-- Cache map-part candidates; these objects rarely change, and scanning every Workspace
+		-- descendant on each two-second player-distance check is unnecessarily expensive.
+		if cachedMapRestPoints == nil then
+			cachedMapRestPoints = {}
+			local world = game:GetService("Workspace")
+			for _, object in ipairs(world:GetDescendants()) do
+				if object:IsA("SpawnLocation") then
+					cachedMapRestPoints[#cachedMapRestPoints + 1] = {
+						Position = object.Position + Vector3.new(0, object.Size.Y * 0.5 + 3, 0),
+						Name = "Detected spawn",
+					}
+				elseif object:IsA("BasePart") then
+					local lowerName = string.lower(object.Name)
+					if string.find(lowerName, "safezone", 1, true) or string.find(lowerName, "safe zone", 1, true) then
+						cachedMapRestPoints[#cachedMapRestPoints + 1] = {
+							Position = object.Position + Vector3.new(0, object.Size.Y * 0.5 + 3, 0),
+							Name = "Detected Safe Zone",
+						}
+					end
+				end
+			end
+		end
+		for _, point in ipairs(cachedMapRestPoints) do
+			addPoint(point.Position, point.Name)
+		end
+
+		-- During a recovery respawn, the new character normally starts at its spawn.
+		-- Include that live position as a candidate, but reject it if it is a BT training area.
+		local currentCharacter = player.Character
+		local currentRoot = currentCharacter and currentCharacter:FindFirstChild("HumanoidRootPart")
+		if currentRoot then addPoint(currentRoot.Position, "Current spawn / starting position") end
+		return points
+	end
+
+	local function chooseRestPoint(excluded)
+		local points = collectRestPoints()
+		local preferred, fallback = nil, nil
+		local preferredDistance, fallbackDistance = -1, -1
+		local minimumDistance = tonumber(CONFIG.BT_REST_MIN_PLAYER_DISTANCE) or 2000
+		for _, point in ipairs(points) do
+			if not (excluded and excluded[point.Key]) then
+				local distance = nearestPlayerDistance(point.Position)
+				if distance > fallbackDistance then
+					fallback, fallbackDistance = point, distance
+				end
+				if distance >= minimumDistance and distance > preferredDistance then
+					preferred, preferredDistance = point, distance
+				end
+			end
+		end
+		if preferred then return preferred, true, preferredDistance end
+		return fallback, false, fallbackDistance
+	end
+
+	local function cancelRecovery(reason)
+		if not running and not QUEST_API.btRecoveryActive then return end
+		runSerial += 1
+		running = false
+		activeRestPoint = nil
+		QUEST_API.btRecoveryRespawnPending = false
+		QUEST_API.btRecoveryActive = false
+		QUEST_API.statReady = false
+		-- Cancel only the travel owned by the active recovery before another farm takes over.
+		pcall(function() TRAVEL.cancel() end)
+		if reason then pushLog("BT recovery cancelled: " .. tostring(reason)) end
+	end
+	QUEST_API.cancelBTRecovery = cancelRecovery
+
+	local function saveCurrentRestPoint()
+		local character = player.Character
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if not (character and humanoid and root and humanoid.Health > 0) then
+			pushLog("BT rest spot not saved: character is not ready")
+			return
+		end
+		if isNearTrainingArea(root.Position) then
+			pushLog("BT rest spot not saved: move away from all configured BT training areas first")
+			return
+		end
+		if humanoid.Health < humanoid.MaxHealth * 0.95 and not QUEST_API.btRecoveryActive then
+			pushLog("BT rest spot not saved: save it while HP is at least 95% (during recovery, a non-BT location may be saved for validation)")
+			return
+		end
+		CONFIG.BT_REST_SPOTS = CONFIG.BT_REST_SPOTS or {}
+		local slot = nil
+		for index = 1, MAX_REST_SPOTS do
+			if typeof(CONFIG.BT_REST_SPOTS[index]) ~= "Vector3" then
+				slot = index
+				break
+			end
+		end
+		slot = slot or nextSaveSlot
+		CONFIG.BT_REST_SPOTS[slot] = root.Position
+		nextSaveSlot = (slot % MAX_REST_SPOTS) + 1
+		if saveConfigIfAuto then saveConfigIfAuto(true) elseif saveConfig then pcall(saveConfig, true) end
+		local nearest = nearestPlayerDistance(root.Position)
+		pushLog(string.format("BT rest spot %d saved (nearest player: %s studs)", slot,
+			nearest == math.huge and "none" or tostring(math.floor(nearest + 0.5))))
+	end
+
+	makeActionRow(statsPage, 11, "🛡", "BT Recovery Rest Spots",
+		"Save up to 3 safe places. Recovery chooses the one farthest from the nearest player; 2,000 studs is the preferred buffer.",
+		"SAVE SPOT", saveCurrentRestPoint)
+	makeActionRow(statsPage, 12, "⌫", "Clear BT Rest Spots",
+		"Remove saved retreat locations. Detected SpawnLocation / SafeZone parts can still be used automatically.",
+		"CLEAR", function()
+			CONFIG.BT_REST_SPOTS = {}
+			nextSaveSlot = 1
+			if saveConfigIfAuto then saveConfigIfAuto(true) elseif saveConfig then pcall(saveConfig, true) end
+			pushLog("BT rest spots cleared")
+		end)
+
+	local function runIsValid(myRun, character, targetIndex)
+		if not isCurrent() or not gui.Parent or myRun ~= runSerial or not running then return false end
+		if not statFarmEnabled or npcFarmEnabled or DT.enabled or selectedStatIndex ~= targetIndex then return false end
+		if player.Character ~= character then return false end
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		return humanoid ~= nil and humanoid.Health > 0
+	end
+
+	local function getRootAndHumanoid(character)
+		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+		local root = character and character:FindFirstChild("HumanoidRootPart")
+		if humanoid and root and humanoid.Health > 0 then return humanoid, root end
+		return nil, nil
+	end
+
+	local function moveToRestPoint(point, myRun, character, targetIndex)
+		if not point or not runIsValid(myRun, character, targetIndex) then return false end
+		local humanoid = character:FindFirstChildOfClass("Humanoid")
+		if humanoid then pcall(function() humanoid:UnequipTools() end) end
+		QUEST_API.statReady = false
+		pushLog("BT recovery: Tweening to " .. point.Name)
+		local arrived = TRAVEL.moveTo(point.Position)
+		if not runIsValid(myRun, character, targetIndex) or arrived ~= true then return false, "travel" end
+		local currentRoot = character:FindFirstChild("HumanoidRootPart")
+		if not currentRoot or (currentRoot.Position - point.Position).Magnitude > ARRIVAL_TOLERANCE then
+			pushLog("BT recovery: rest-point arrival could not be verified")
+			return false, "travel"
+		end
+		activeRestPoint = point
+
+		-- Reject any meaningful health loss during validation, even if a later regen tick
+		-- would hide the loss from a single start/end comparison.
+		local startHealth = humanoid.Health
+		local lastObservedHealth = startHealth
+		local damageDetected = false
+		-- Any real downward HP step during validation means this point is still damaging.
+		-- This remains sensitive to small ticks even when regeneration later offsets them.
+		local healthConnection = humanoid.HealthChanged:Connect(function(newHealth)
+			if lastObservedHealth - newHealth > 0.1 then damageDetected = true end
+			lastObservedHealth = newHealth
+		end)
+		local startAt = os.clock()
+		while os.clock() - startAt < REST_VALIDATION_SECONDS do
+			task.wait(0.2)
+			if not runIsValid(myRun, character, targetIndex) then
+				healthConnection:Disconnect()
+				return false, "cancelled"
+			end
+			if damageDetected or humanoid.Health < startHealth - 0.1 then
+				healthConnection:Disconnect()
+				pushLog("BT recovery: " .. point.Name .. " still caused damage; trying another rest point")
+				-- Keep this as the physical current point. If all alternatives fail, do not
+				-- mistakenly believe we are still at the previous location.
+				return false, "unsafe"
+			end
+		end
+		healthConnection:Disconnect()
+		local nearest = nearestPlayerDistance(point.Position)
+		local minimumDistance = tonumber(CONFIG.BT_REST_MIN_PLAYER_DISTANCE) or 2000
+		if nearest < minimumDistance then
+			pushLog(string.format("BT recovery: resting at best available point, but nearest player is only %.0f studs away", nearest))
+		else
+			pushLog("BT recovery: rest point verified; nearest player is outside the preferred distance buffer")
+		end
+		return true, "validated"
+	end
+
+	local function recoverAtRestPoint(myRun, character, targetIndex)
+		local excluded = {}
+		local lastExcludedReset = os.clock()
+		local validated = false
+		while runIsValid(myRun, character, targetIndex) do
+			local point, meetsBuffer = chooseRestPoint(excluded)
+			if not point then
+				if activeRestPoint then
+					-- All known alternatives were tested. Stay at the last reached point while
+					-- waiting for player movement or a newly saved candidate; never tween back to BT.
+					local currentHumanoid, currentRoot = getRootAndHumanoid(character)
+					if currentHumanoid and currentRoot
+						and (currentRoot.Position - activeRestPoint.Position).Magnitude <= ARRIVAL_TOLERANCE then
+						local stable = true
+						local initialHealth = currentHumanoid.Health
+						local lastHealth = initialHealth
+						local conn = currentHumanoid.HealthChanged:Connect(function(newHealth)
+							if lastHealth - newHealth > 0.1 then stable = false end
+							lastHealth = newHealth
+						end)
+						local checkStart = os.clock()
+						while stable and os.clock() - checkStart < REST_VALIDATION_SECONDS do
+							task.wait(0.2)
+							if not runIsValid(myRun, character, targetIndex) then break end
+							if currentHumanoid.Health < initialHealth - 0.1 then stable = false end
+						end
+						conn:Disconnect()
+						if stable and runIsValid(myRun, character, targetIndex) then
+							validated = true
+							pushLog("BT recovery: current rest point is no longer taking health; recovery continues here")
+							break
+						end
+					end
+				end
+				if not validated then
+					if os.clock() - lastNoRestLog >= 10 then
+						lastNoRestLog = os.clock()
+						pushLog("BT recovery: no verified alternate rest point is available; staying at the farthest reached candidate and retrying")
+					end
+					task.wait(2)
+					-- Other players can move and a point that was damaged can become safe later.
+					if os.clock() - lastExcludedReset >= 15 then
+						excluded = {}
+						lastExcludedReset = os.clock()
+					end
+				end
+			else
+				if not meetsBuffer then
+					pushLog("BT recovery warning: no saved point is beyond the configured player-distance buffer; using the farthest available point")
+				end
+				local moved, moveReason = moveToRestPoint(point, myRun, character, targetIndex)
+				if moved then
+					validated = true
+					break
+				end
+				excluded[point.Key] = true
+				if moveReason == "travel" and not activeRestPoint then task.wait(1) end
+			end
+		end
+		if not validated then return false end
+
+		local lastRetargetCheck = 0
+		local lastHpNotice = 0
+		local lastHealth = -1
+		local fullSince = nil
+		while runIsValid(myRun, character, targetIndex) do
+			local humanoid, root = getRootAndHumanoid(character)
+			if not humanoid or not root then return false end
+			local now = os.clock()
+			local maxHealth = math.max(1, humanoid.MaxHealth)
+			local health = humanoid.Health
+
+			-- If players approach the active rest point, move to a better saved location when one exists.
+			if now - lastRetargetCheck >= 2 then
+				lastRetargetCheck = now
+				local nearest = nearestPlayerDistance(activeRestPoint.Position)
+				local minimumDistance = tonumber(CONFIG.BT_REST_MIN_PLAYER_DISTANCE) or 2000
+				if nearest < minimumDistance and now - lastRetargetLog >= 8 then
+					lastRetargetLog = now
+					local currentKey = activeRestPoint.Key
+					local wasExcluded = excluded[currentKey]
+					-- Exclude the current location and all locations already found unsafe/blocked.
+					excluded[currentKey] = true
+					local alternate, alternateMeetsBuffer, alternateDistance = chooseRestPoint(excluded)
+					if not wasExcluded then excluded[currentKey] = nil end
+					if alternate and (alternateMeetsBuffer or alternateDistance > nearest + 100) then
+						pushLog("BT recovery: a player approached; moving to a more distant rest point")
+						local old = activeRestPoint
+						local moved, moveReason = moveToRestPoint(alternate, myRun, character, targetIndex)
+						if not moved then
+							-- A blocked trip leaves us at the old point; an unsafe validation leaves us
+							-- physically at the alternate point. Avoid retrying either point immediately.
+							excluded[alternate.Key] = true
+							if moveReason == "travel" then activeRestPoint = old end
+						end
+					elseif not alternate then
+						pushLog("BT recovery: no farther saved rest point is available; staying at the farthest known point")
+					end
+				end
+			end
+
+			if health >= maxHealth * FULL_HP_RATIO then
+				fullSince = fullSince or now
+				if now - fullSince >= 0.8 then return true end
+			else
+				fullSince = nil
+			end
+
+			if now - lastHpNotice >= 20 then
+				lastHpNotice = now
+				if health > lastHealth then
+					pushLog(string.format("BT recovery: HP recovering (%.0f%%)", health / maxHealth * 100))
+				else
+					pushLog(string.format("BT recovery: waiting for HP regeneration (%.0f%%). No artificial heal is used.", health / maxHealth * 100))
+				end
+				lastHealth = health
+			end
+			task.wait(RECOVERY_POLL)
+		end
+		return false
+	end
+
+	local function runRecovery(myRun, character, targetIndex, targetPosition, cause)
+		local success, err = pcall(function()
+			QUEST_API.statReady = false
+			local humanoid = character:FindFirstChildOfClass("Humanoid")
+			if humanoid then pcall(function() humanoid:UnequipTools() end) end
+			pushLog(string.format("BT recovery started: HP %.0f%%; retreat trigger 40%% (%s)",
+				humanoid and humanoid.Health / math.max(1, humanoid.MaxHealth) * 100 or 0, cause))
+			pcall(fireInvisibility) -- use the existing game skill when enabled; it is not treated as radar protection
+
+			local recovered = recoverAtRestPoint(myRun, character, targetIndex)
+			if not recovered or not runIsValid(myRun, character, targetIndex) then return end
+
+			-- Health is full and stable. Return to the originally selected BT coordinates, never a new/guessed point.
+			while runIsValid(myRun, character, targetIndex) do
+				QUEST_API.statReady = false
+				pushLog("BT recovery: full HP verified; Tweening back to " .. getSelectedStatOption().Name)
+				local arrived = TRAVEL.moveTo(targetPosition)
+				if not runIsValid(myRun, character, targetIndex) then return end
+				local root = character:FindFirstChild("HumanoidRootPart")
+				local distance = root and (root.Position - targetPosition).Magnitude or math.huge
+				if arrived == true and distance <= ARRIVAL_TOLERANCE then
+					local currentHumanoid = character:FindFirstChildOfClass("Humanoid")
+					if currentHumanoid and currentHumanoid.Health > 0 then
+						QUEST_API.statReady = true
+						local toolOk, toolErr = pcall(equipTrainingToolForCategory, "BT")
+						if not toolOk then
+							warn("[RYU] BT recovery returned, but tool equip failed: " .. tostring(toolErr))
+							pushLog("BT recovery: returned successfully; normal tool auto-equip will retry")
+						end
+						local spotOk, spotErr = pcall(recordGrindState, targetPosition, getSelectedStatOption().SpotName, nil)
+						if not spotOk then warn("[RYU] BT recovery grind-state save failed: " .. tostring(spotErr)) end
+						pushLog("BT recovery complete: returned to " .. getSelectedStatOption().Name .. "; farming resumed")
+					end
+					return
+				end
+				pushLog("BT recovery: return Tween was blocked or failed verification; retrying in 3 seconds")
+				task.wait(3)
+			end
+		end)
+
+		if myRun == runSerial then
+			if success then
+				running = false
+				QUEST_API.btRecoveryActive = false
+				activeRestPoint = nil
+			else
+				-- Fail closed: keep the watchdog and training-tool loop paused until the
+				-- user changes target or turns Stat Farming OFF, rather than forcing BT return.
+				running = true
+				QUEST_API.btRecoveryActive = true
+				QUEST_API.statReady = false
+				warn("[RYU] BT recovery error; recovery safety lock remains active: " .. tostring(err))
+				pushLog("BT recovery paused safely after an error. Change BT target or switch Stat Farming OFF to cancel.")
+			end
+		end
+	end
+
+	QUEST_API.resumeBTRecoveryAfterRespawn = function(character)
+		local option = getSelectedStatOption()
+		local humanoid, root = getRootAndHumanoid(character)
+		if not (statFarmEnabled and not npcFarmEnabled and not DT.enabled and option
+			and option.Category == "BT" and humanoid and root) then
+			return false
+		end
+		running = true
+		QUEST_API.btRecoveryActive = true
+		QUEST_API.statReady = false
+		runSerial += 1
+		local myRun = runSerial
+		task.spawn(runRecovery, myRun, character, selectedStatIndex, option.Position, "respawned during recovery")
+		return true
+	end
+
+	local function beginRecoveryIfNeeded(character, humanoid, health, previousHealth, elapsed)
+		if running or QUEST_API.btRecoveryActive or not isCurrent() or not gui.Parent then return false end
+		local option = getSelectedStatOption()
+		if not (statFarmEnabled and option and option.Category == "BT" and not npcFarmEnabled and not DT.enabled
+			and player.Character == character and humanoid and humanoid.Health > 0) then
+			return false
+		end
+		local maxHealth = math.max(1, humanoid.MaxHealth)
+		local thresholdHit = health <= maxHealth * RETREAT_HP_RATIO
+		local damage = (previousHealth or health) - health
+		local damageSpike = damage >= maxHealth * 0.25 and elapsed <= 0.5 and health <= maxHealth * 0.70
+		if not (thresholdHit or damageSpike) then return false end
+		running = true
+		QUEST_API.btRecoveryActive = true
+		runSerial += 1
+		local myRun = runSerial
+		local targetIndex = selectedStatIndex
+		local targetPosition = option.Position
+		local cause = thresholdHit and "40% HP threshold" or "rapid damage spike"
+		task.spawn(runRecovery, myRun, character, targetIndex, targetPosition, cause)
+		return true
+	end
+
+	task.spawn(function()
+		local watchedCharacter = nil
+		local watchedHumanoid = nil
+		local previousHealth = nil
+		local previousAt = nil
+		local eventPreviousHealth = nil
+		local eventPreviousAt = nil
+		local healthChangedConnection = nil
+		local function resetWatch()
+			if healthChangedConnection then
+				healthChangedConnection:Disconnect()
+				healthChangedConnection = nil
+			end
+			watchedCharacter, watchedHumanoid = nil, nil
+			previousHealth, previousAt = nil, nil
+			eventPreviousHealth, eventPreviousAt = nil, nil
+		end
+		while gui.Parent and isCurrent() do
+			task.wait(RECOVERY_POLL)
+			local option = getSelectedStatOption()
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			if not (statFarmEnabled and option and option.Category == "BT" and not npcFarmEnabled and not DT.enabled
+				and not QUEST_API.btRecoveryActive and character and humanoid and humanoid.Health > 0) then
+				resetWatch()
+			else
+				local now = os.clock()
+				if watchedCharacter ~= character or watchedHumanoid ~= humanoid then
+					resetWatch()
+					watchedCharacter, watchedHumanoid = character, humanoid
+					previousHealth, previousAt = humanoid.Health, now
+					eventPreviousHealth, eventPreviousAt = humanoid.Health, now
+					-- HealthChanged reacts immediately to a large damage event; the polling check below
+					-- remains as a fallback for characters that begin below the 40% threshold.
+					healthChangedConnection = humanoid.HealthChanged:Connect(function(newHealth)
+						local eventNow = os.clock()
+						local eventElapsed = math.max(0.001, eventNow - (eventPreviousAt or eventNow))
+						local oldHealth = eventPreviousHealth or newHealth
+						eventPreviousHealth, eventPreviousAt = newHealth, eventNow
+						beginRecoveryIfNeeded(character, humanoid, newHealth, oldHealth, eventElapsed)
+					end)
+					beginRecoveryIfNeeded(character, humanoid, humanoid.Health, humanoid.Health, RECOVERY_POLL)
+				else
+					local health = humanoid.Health
+					local elapsed = math.max(0.001, now - (previousAt or now))
+					beginRecoveryIfNeeded(character, humanoid, health, previousHealth or health, elapsed)
+					previousHealth, previousAt = health, now
+				end
+			end
+		end
+		resetWatch()
+	end)
+end)()
+
+-- Stat Farming position watchdog:
+-- Each STAT_OPTIONS entry contains the exact training Vector3. When farming is ON,
+-- no travel tween is active, and the character has become stationary away from that
+-- saved point, re-check the live HumanoidRootPart distance and correct with the same
+-- TweenService helper. A cooldown prevents repeated movement attempts if a route is blocked.
+task.spawn(function()
+	local POSITION_TOLERANCE = 6 -- matches TRAVEL.moveTo destination verification
+	local STATIONARY_SECONDS = 1.5
+	local CHECK_INTERVAL = 0.5
+	local STATIONARY_DISPLACEMENT = 0.35 -- studs moved per check; ignore tiny physics jitter
+	local CORRECTION_COOLDOWN = 10
+	local watchedCharacter = nil
+	local watchedRoot = nil
+	local watchedTargetIndex = nil
+	local previousPosition = nil
+	local stationarySince = nil
+	local lastCorrectionAt = -math.huge
+	local correctionBusy = false
+
+	local function resetWatch()
+		watchedCharacter = nil
+		watchedRoot = nil
+		watchedTargetIndex = nil
+		previousPosition = nil
+		stationarySince = nil
+	end
+
+	while gui.Parent and isCurrent() do
+		task.wait(CHECK_INTERVAL)
+		if not statFarmEnabled or npcFarmEnabled or DT.enabled or QUEST_API.btRecoveryActive then
+			resetWatch()
+		else
+			local option = getSelectedStatOption()
+			local character = player.Character
+			local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+			local root = character and character:FindFirstChild("HumanoidRootPart")
+			if not (option and character and humanoid and humanoid.Health > 0 and root and root:IsDescendantOf(character)) then
+				resetWatch()
+			else
+				local now = os.clock()
+				local currentPosition = root.Position
+				if watchedCharacter ~= character or watchedRoot ~= root or watchedTargetIndex ~= selectedStatIndex then
+					watchedCharacter = character
+					watchedRoot = root
+					watchedTargetIndex = selectedStatIndex
+					previousPosition = currentPosition
+					stationarySince = now
+					lastCorrectionAt = -math.huge -- new character/area gets a fresh correction window
+				else
+					local displacement = previousPosition and (currentPosition - previousPosition).Magnitude or math.huge
+					if displacement >= STATIONARY_DISPLACEMENT then
+						stationarySince = now
+					end
+					previousPosition = currentPosition
+				end
+
+				local distanceFromTarget = (currentPosition - option.Position).Magnitude
+				local travelActive = TRAVEL.isMoving()
+				local stationaryLongEnough = stationarySince and (now - stationarySince) >= STATIONARY_SECONDS
+				local travelStalled = travelActive and stationaryLongEnough
+				local canCorrect = not travelActive or travelStalled
+
+				if distanceFromTarget <= POSITION_TOLERANCE then
+					stationarySince = now
+				elseif canCorrect and not correctionBusy and stationaryLongEnough
+					and (now - lastCorrectionAt) >= CORRECTION_COOLDOWN then
+					correctionBusy = true
+					lastCorrectionAt = now
+
+					local expectedCharacter = character
+					local expectedIndex = selectedStatIndex
+					local expectedPosition = option.Position
+					local expectedName = option.Name
+					local expectedCategory = option.Category
+					local measuredDistance = distanceFromTarget
+					local cancelStalledTween = travelStalled == true
+
+					task.spawn(function()
+						local success, arrived = pcall(function()
+							if not isCurrent() or not statFarmEnabled or npcFarmEnabled or DT.enabled
+								or QUEST_API.btRecoveryActive or player.Character ~= expectedCharacter or selectedStatIndex ~= expectedIndex then
+								return false
+							end
+							if cancelStalledTween then
+								pushLog("Stat Farming travel stalled; cancelling the stalled tween and retrying the selected area")
+								TRAVEL.cancel()
+								task.wait(0.05)
+							end
+							QUEST_API.statReady = false
+							pushLog(string.format(
+								"Stat Farming position check: %.1f studs from %s; correcting with TweenService",
+								measuredDistance, expectedName
+							))
+							return TRAVEL.moveTo(expectedPosition)
+						end)
+						local postOk, postErr = pcall(function()
+							local currentRoot = player.Character and player.Character:FindFirstChild("HumanoidRootPart")
+							local verifiedDistance = currentRoot and (currentRoot.Position - expectedPosition).Magnitude or math.huge
+							local stillSameTarget = isCurrent() and statFarmEnabled and not npcFarmEnabled and not DT.enabled
+								and not QUEST_API.btRecoveryActive and player.Character == expectedCharacter and selectedStatIndex == expectedIndex
+							if stillSameTarget then
+								if success and arrived == true and verifiedDistance <= POSITION_TOLERANCE then
+									QUEST_API.statReady = true
+									equipTrainingToolForCategory(expectedCategory)
+									recordGrindState(expectedPosition, expectedName, nil)
+									pushLog(string.format(
+										"Stat Farming position verified: %.1f studs from %s (tolerance %.0f)",
+										verifiedDistance, expectedName, POSITION_TOLERANCE
+									))
+									if saveConfig then pcall(saveConfig, true) end
+								else
+									QUEST_API.statReady = false
+									pushLog("Stat Farming position correction failed or was blocked; checking again after cooldown")
+								end
+							end
+						end)
+						if not postOk then
+							QUEST_API.statReady = false
+							warn("[RYU] Stat position validation failed: " .. tostring(postErr))
+						end
+						correctionBusy = false
+					end)
+				end
+			end
+		end
+	end
+end)
+
+farmToggleSetters.AUTO_BEST_AREA = select(2, makeToggleRow(statsPage, 10, "⬆", "Auto Best Area",
 	"While Auto Farm Stats is ON, moves you to a better area of the same stat once you reach it.",
 	CONFIG.AUTO_BEST_AREA,
 	function(val)
@@ -5571,8 +6330,7 @@ local _, setAutoBestArea = makeToggleRow(statsPage, 10, "⬆", "Auto Best Area",
 		pushLog("Auto Best Area: " .. (val and "ON" or "OFF"))
 		saveConfigIfAuto()
 	end
-)
-farmToggleSetters.AUTO_BEST_AREA = setAutoBestArea
+))
 
 task.spawn(function()
 	-- strength needed for an area; BT uses the "never die" value so AFK training stays safe
@@ -5591,7 +6349,7 @@ task.spawn(function()
 		local hum = char and char:FindFirstChildOfClass("Humanoid")
 		local travelling = TRAVEL.isMoving()
 		local best = nil
-		if CONFIG.AUTO_BEST_AREA and statFarmEnabled and not DT.enabled and not travelling and hum and hum.Health > 0 then
+		if CONFIG.AUTO_BEST_AREA and statFarmEnabled and not DT.enabled and not QUEST_API.btRecoveryActive and not travelling and hum and hum.Health > 0 then
 			local current = getSelectedStatOption()
 			local value = tonumber(readPlayerStatValue(current.Category)) or 0
 			local bestNeed = needFor(current) or 0
@@ -5612,14 +6370,14 @@ task.spawn(function()
 	end
 end)
 
-statFarmToggleBtn.MouseButton1Click:Connect(function()
+QUEST_API.statFarmToggleBtn.MouseButton1Click:Connect(function()
 	QUEST_API.setStatFarm(not statFarmEnabled)
 end)
 
 end
 
 --// 5a. WEIGHT GRIND (Leg / Fist / BT)
-do
+(function()
 	local holder = makeInstance("Frame", {
 		LayoutOrder = 1, -- right under Stat & Area
 		Size = UDim2.new(1, 0, 0, 0),
@@ -5667,7 +6425,7 @@ do
 			local selectedWeightUsesTool = CONFIG.WEIGHT_GRIND and selected and selected.Tool ~= nil
 			-- Leg Weight has no Tool object, so normal FS/PSY training must remain equipped
 			-- even while the Leg Weight request is active. Fist/BT keep their weight tool held.
-			if isCurrent() and gui.Parent and statFarmEnabled and not selectedWeightUsesTool then
+			if isCurrent() and gui.Parent and statFarmEnabled and not QUEST_API.btRecoveryActive and not selectedWeightUsesTool then
 				if forceRestore or CONFIG.GRIND_WEIGHT == "None" or (selected and not selected.Tool) then
 					equipTrainingToolForCategory(detectedActiveStatKey)
 				end
@@ -5777,7 +6535,7 @@ do
 			-- do not pull a weight tool out while the stat farm is tweening to the area
 			local travelling = statFarmEnabled and TRAVEL.isMoving()
 
-			if w and hum and hum.Health > 0 and not (w.Tool and travelling) then
+			if w and hum and hum.Health > 0 and not QUEST_API.btRecoveryActive and not (w.Tool and travelling) then
 				local tool, held = nil, true
 				if w.Tool then
 					held = char:FindFirstChild(w.Tool)
@@ -5793,6 +6551,7 @@ do
 
 					local remote = game:GetService("ReplicatedStorage"):FindFirstChild("RemoteEvent")
 					local stillWanted = isCurrent() and gui.Parent and CONFIG.WEIGHT_GRIND and CONFIG.GRIND_WEIGHT == key
+						and not QUEST_API.btRecoveryActive
 					if remote and stillWanted and (not w.Tool or tool.Parent == char) then
 						local n = CONFIG[w.Num]
 						remote:FireServer({ w.Request, n }) -- [RISKY] game weight/equipment remote
@@ -5805,10 +6564,10 @@ do
 			task.wait(1)
 		end
 	end)
-end
+end)()
 
 --// 5b. DEATH TRAINING (BT ladder: survive each spot for N seconds, then step up while HP allows)
-do
+(function()
 	local statsPage = pages["Stat Farming"]
 
 	local ladder = {}
@@ -6036,6 +6795,9 @@ do
 
 	local function setEnabled(on, silent)
 		on = on == true
+		if on and QUEST_API.cancelBTRecovery then
+			QUEST_API.cancelBTRecovery("Death Training enabled")
+		end
 		DT.enabled = on
 		if on then
 			-- death training owns movement, so the other farms are switched off
@@ -6092,10 +6854,10 @@ do
 			task.wait(0.25)
 		end
 	end)
-end
+end)()
 
 --// Auto Farm Stats: collapsible sections so the page stays short (tap a title to open / close it)
-do
+(function()
 	local page = pages["Stat Farming"]
 	local GROUPS = {
 		{ Title = "Weights",        Order = 10, Orders = { [1] = true } },
@@ -6188,7 +6950,7 @@ do
 			end)
 		end
 	end
-end
+end)()
 
 --// 5b. SHOP PAGE (demon shard packs). Open buttons are display-only until the pack-open remote is added (see openPack)
 do
@@ -7886,7 +8648,7 @@ do
 end)()
 end
 
-do
+(function()
 --// 6. WIKI PAGE - EXPANDED IN-GAME FIELD GUIDE
 local wikiPage = pages["Wiki"]
 local WIKI_BASE = "https://superpowertrainingsimulator.wiki"
@@ -8586,9 +9348,9 @@ wikiSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
 	renderWikiSection(wikiSearchBox.Text)
 end)
 task.defer(function() renderWikiSection("") end)
-end
+end)()
 
-do
+(function()
 --// 7. LOGS PAGE
 local logsPage = pages["Logs"]
 
@@ -8634,9 +9396,9 @@ clearLogsBtn.MouseButton1Click:Connect(function()
 end)
 
 pushLog("Demonic Sect Hub UI ready")
-end
+end)()
 
-do
+(function()
 --// 8. SETTINGS PAGE
 local settingsPage = pages["Settings"]
 
@@ -8787,14 +9549,12 @@ local hopRadiusLabel = makeInstance("TextLabel", {
 }, hopCard)
 
 -- Exact Nearby Player radius visualization and detection boundary.
--- The three rings are built from Beam segments whose Attachments are CHILDREN OF
--- the exact local BasePart returned by getNearbyPlayerRoot(), which is also the
--- root used by findNearbyPlayer(). Attachments live on that root at local offsets;
--- Beam render objects live in Workspace and connect those moving endpoints. This
--- means the rings follow the character without camera-space placement or a render loop.
--- adornment CFrame offsets, welded Parts, head UI, or a RenderStepped position loop.
--- Color: bright cyan RGB(0, 255, 255). All ring segments use the same radius
--- value that findNearbyPlayer() tests with a 3D squared-distance comparison.
+-- A single WireframeHandleAdornment is rendered ON the local HumanoidRootPart.
+-- Its AddPath coordinates are local to Adornee's center, so the three great-circle
+-- rings follow the character in world space without camera-relative positioning,
+-- Workspace parts, welded Parts, Beam attachment chains, or a per-frame update loop.
+-- The detector below uses the same getNearbyPlayerRoot() origin and same radius.
+-- Color: bright cyan RGB(0, 255, 255). No character UI, head orb, or filled sphere.
 local destroyedOldPreviews = {}
 for _, previewName in ipairs({
 	"RYU_HUB_HOP_RADIUS_PREVIEW",
@@ -8821,6 +9581,7 @@ local legacyRadiusVisualNames = {
 	RYUHubNearbyRadius3D = true,
 	RYUHubNearbyRadius3D_Beam = true,
 	RYUHubHopRadiusBeamRender = true,
+	RYUHubNearbyPlayerRadiusFOV = true,
 }
 local function removeLegacyRadiusVisuals(container)
 	if not container then return end
@@ -8836,23 +9597,24 @@ end
 removeLegacyRadiusVisuals(player:FindFirstChild("PlayerGui"))
 removeLegacyRadiusVisuals(player.Character)
 removeLegacyRadiusVisuals(workspace.CurrentCamera)
+-- Older builds could leave the preview nested in a Workspace folder/character model.
+-- Sweep Workspace descendants before making the single current adornee-bound radius.
+removeLegacyRadiusVisuals(workspace)
 for _, legacyName in ipairs({
 	"RYUHubNearbyPlayerRadiusBoundary", "RYUHubNearbyPlayerRadiusRings",
 	"RYUHubNearbyPlayerRadius", "RYUHubNearbyRadius3D",
-	"RYUHubHopRadiusBeamRender",
+	"RYUHubHopRadiusBeamRender", "RYUHubNearbyPlayerRadiusFOV",
 }) do
 	local legacy = workspace:FindFirstChild(legacyName)
 	if legacy then pcall(function() legacy:Destroy() end) end
 end
 
 local HOP_PREVIEW_COLOR = Color3.fromRGB(0, 255, 255)
-local HOP_RING_SEGMENTS = 24 -- 72 short Beam segments total: 3 circles x 24
-local HOP_RING_WIDTH = 0.65
-local hopPreviewFolder = nil
+local HOP_RING_SEGMENTS = 64
+local HOP_RING_THICKNESS = 2.5
+local hopPreviewAdornment = nil
 local hopPreviewRoot = nil
 local hopPreviewRadius = nil
-local hopPreviewAttachments = {}
-local hopPreviewBeams = {}
 local waitingPreviewCharacter = nil
 
 local function getHopPreviewRoot(char)
@@ -8860,33 +9622,13 @@ local function getHopPreviewRoot(char)
 	return getNearbyPlayerRoot(char)
 end
 
-local function setHopPreviewVisible(visible)
-	for _, beam in ipairs(hopPreviewBeams) do
-		if beam and beam.Parent then beam.Enabled = visible == true end
-	end
-end
-
 local function destroyHopPreview()
-	if hopPreviewFolder then
-		pcall(function() hopPreviewFolder:Destroy() end)
+	if hopPreviewAdornment then
+		pcall(function() hopPreviewAdornment:Destroy() end)
 	end
-	for _, group in ipairs(hopPreviewAttachments) do
-		if type(group) == "table" then
-			for _, attachment in ipairs(group) do
-				if attachment and attachment.Parent then
-					pcall(function() attachment:Destroy() end)
-				end
-			end
-		elseif typeof(group) == "Instance" and group.Parent then
-			-- Backward compatibility if an earlier build stored a flat attachment list.
-			pcall(function() group:Destroy() end)
-		end
-	end
-	hopPreviewFolder = nil
+	hopPreviewAdornment = nil
 	hopPreviewRoot = nil
 	hopPreviewRadius = nil
-	table.clear(hopPreviewAttachments)
-	table.clear(hopPreviewBeams)
 	genv.RYU_HUB_HOP_RADIUS_PREVIEW = nil
 	genv.RYU_HUB_HOP_RADIUS_SPHERE = nil
 	genv.RYU_HUB_HOP_RADIUS_VOLUME = nil
@@ -8905,18 +9647,15 @@ local function ringPoint(plane, angle, radius)
 	return Vector3.new(0, c, sn) -- vertical ring through local Y/Z
 end
 
-local function updateHopRadiusGeometry(radius)
+local function addRadiusRingPaths(adornment, radius)
+	adornment:Clear()
 	for plane = 1, 3 do
-		local group = hopPreviewAttachments[plane]
-		if group then
-			for index, attachment in ipairs(group) do
-				if not (attachment and attachment.Parent == hopPreviewRoot) then
-					error("Nearby radius attachment lost its character root")
-				end
-				local angle = (2 * math.pi * (index - 1)) / HOP_RING_SEGMENTS
-				attachment.Position = ringPoint(plane, angle, radius)
-			end
+		local points = table.create(HOP_RING_SEGMENTS)
+		for index = 1, HOP_RING_SEGMENTS do
+			local angle = (2 * math.pi * (index - 1)) / HOP_RING_SEGMENTS
+			points[index] = ringPoint(plane, angle, radius)
 		end
+		adornment:AddPath(points, true)
 	end
 end
 
@@ -8926,82 +9665,41 @@ local function buildHopPreview(root)
 	if root ~= getHopPreviewRoot(player.Character) then return false end
 
 	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, HOP_MIN, HOP_MAX)
-	local createdFolder, createdAttachments = nil, {}
-	local ok, result = pcall(function()
-		local folder = Instance.new("Folder")
-		createdFolder = folder
-		folder.Name = "RYUHubHopRadiusBeamRender"
-
-		local groups = {}
-		local beams = {}
-		for plane = 1, 3 do
-			local attachments = {}
-			for index = 1, HOP_RING_SEGMENTS do
-				local angle = (2 * math.pi * (index - 1)) / HOP_RING_SEGMENTS
-				local attachment = Instance.new("Attachment")
-				attachment.Name = string.format("RYUHubNearbyRadius_Attachment_%d_%d", plane, index)
-				attachment.Position = ringPoint(plane, angle, radius)
-				attachment.Parent = root -- local coordinate frame follows the HumanoidRootPart itself
-				attachments[index] = attachment
-				createdAttachments[#createdAttachments + 1] = attachment
-			end
-
-			for index = 1, HOP_RING_SEGMENTS do
-				local nextIndex = (index % HOP_RING_SEGMENTS) + 1
-				local beam = Instance.new("Beam")
-				beam.Name = string.format("RYUHubNearbyRadius_Beam_%d_%d", plane, index)
-				beam.Attachment0 = attachments[index]
-				beam.Attachment1 = attachments[nextIndex]
-				beam.Color = ColorSequence.new(HOP_PREVIEW_COLOR)
-				beam.Transparency = NumberSequence.new(0)
-				beam.Width0 = HOP_RING_WIDTH
-				beam.Width1 = HOP_RING_WIDTH
-				beam.FaceCamera = true -- only the line's thickness faces the camera; endpoints stay world-attached
-				beam.LightEmission = 1
-				beam.LightInfluence = 0
-				beam.Segments = 1
-				beam.Enabled = true
-				beam.Parent = folder
-				beams[#beams + 1] = beam
-			end
-			groups[plane] = attachments
+	local adornment = nil
+	local ok, err = pcall(function()
+ 		adornment = Instance.new("WireframeHandleAdornment")
+		adornment.Name = "RYUHubNearbyPlayerRadiusFOV"
+		-- Put the adornment in Workspace, then bind its Adornee before adding any path.
+		adornment.Parent = workspace
+		adornment.Adornee = root
+		adornment.CFrame = CFrame.new() -- identity transform at the Adornee center
+		adornment.SizeRelativeOffset = Vector3.zero
+		adornment.Color3 = HOP_PREVIEW_COLOR
+		adornment.Transparency = 0
+		adornment.Thickness = HOP_RING_THICKNESS
+		adornment.AlwaysOnTop = true
+		adornment.ZIndex = 10
+		adornment.Visible = true
+		adornment.Scale = Vector3.new(1, 1, 1)
+		-- AddPath coordinates are local to the center of this exact root part.
+		addRadiusRingPaths(adornment, radius)
+		if adornment.Adornee ~= root or adornment.Parent ~= workspace then
+			error("wireframe adornment did not retain the local root Adornee")
 		end
-
-		-- Keep Beam instances in a stable Workspace container. Their endpoints are still
-		-- Attachments parented directly to the local root, so only the lines' endpoints
-		-- move with the character; the render container itself never moves.
-		folder.Parent = workspace
-		-- Roblox only renders a Beam when the Beam and both endpoints are in Workspace.
-		for _, group in ipairs(groups) do
-			for _, attachment in ipairs(group) do
-				if not attachment:IsDescendantOf(workspace) then
-					error("radius attachment is not in Workspace")
-				end
-			end
-		end
-		for _, beam in ipairs(beams) do
-			if not beam:IsDescendantOf(workspace) then error("radius Beam is not in Workspace") end
-		end
-		return { Folder = folder, Groups = groups, Beams = beams }
 	end)
 
-	if not ok or not result then
-		if createdFolder then pcall(function() createdFolder:Destroy() end) end
-		for _, attachment in ipairs(createdAttachments) do
-			pcall(function() attachment:Destroy() end)
-		end
-		warn("[RYU] Nearby radius Beam rings failed to attach: " .. tostring(result))
+	if not ok or not adornment then
+		if adornment then pcall(function() adornment:Destroy() end) end
+		warn("[RYU] Nearby radius wireframe failed to attach: " .. tostring(err))
 		return false
 	end
 
-	hopPreviewFolder = result.Folder
+	hopPreviewAdornment = adornment
 	hopPreviewRoot = root
 	hopPreviewRadius = radius
-	hopPreviewAttachments = result.Groups
-	hopPreviewBeams = result.Beams
-	genv.RYU_HUB_HOP_RADIUS_PREVIEW = result.Folder
+	genv.RYU_HUB_HOP_RADIUS_PREVIEW = adornment
 	genv.RYU_HUB_HOP_RADIUS_SPHERE = nil
-	genv.RYU_HUB_HOP_RADIUS_VOLUME = result.Folder
+	genv.RYU_HUB_HOP_RADIUS_VOLUME = adornment
 	genv.RYU_HUB_HOP_RADIUS_CENTER = nil
 	genv.RYU_HUB_HOP_RADIUS_DISTANCE_GUI = nil
 	return true
@@ -9010,29 +9708,29 @@ end
 local function updateHopRadiusPreview()
 	local root = getHopPreviewRoot(player.Character)
 	if not root or not root:IsDescendantOf(workspace) then
-		setHopPreviewVisible(false)
+		destroyHopPreview()
 		return false
 	end
 
-	if not hopPreviewFolder or hopPreviewFolder.Parent ~= workspace or hopPreviewRoot ~= root then
+	if not hopPreviewAdornment or hopPreviewAdornment.Parent ~= workspace
+		or hopPreviewRoot ~= root or hopPreviewAdornment.Adornee ~= root then
 		local built = buildHopPreview(root)
 		if not built then
-			pushLog("Nearby radius rings could not attach to the character root")
+			pushLog("Nearby radius rings could not attach to your HumanoidRootPart")
 			return false
 		end
 	end
 
 	local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, HOP_MIN, HOP_MAX)
 	if radius ~= hopPreviewRadius then
-		local ok, err = pcall(updateHopRadiusGeometry, radius)
+		local ok, err = pcall(addRadiusRingPaths, hopPreviewAdornment, radius)
 		if not ok then
-			warn("[RYU] Nearby radius Beam rings update failed: " .. tostring(err))
+			warn("[RYU] Nearby radius wireframe update failed: " .. tostring(err))
 			destroyHopPreview()
 			return false
 		end
 		hopPreviewRadius = radius
 	end
-	setHopPreviewVisible(true)
 	return true
 end
 
@@ -10214,11 +10912,11 @@ makeActionRow(
 		pushLog(deleteConfig() and "Saved config deleted" or "Could not delete config (executor lacks delfile)")
 	end
 )
-end
+end)()
 
 --// Remove the legacy risk label from the main Stat Farming control only.
 --// Separate modules such as Death Training keep their own warning labels.
-do
+(function()
 	local statPage = pages["Stat Farming"]
 	if statPage then
 		for _, item in ipairs(statPage:GetDescendants()) do
@@ -10230,8 +10928,9 @@ do
 			end
 		end
 	end
-end
+end)()
 
+(function()
 --// Optimized Living NPC Cache & Auto Bring Helpers
 local function getNPCRootPart(model)
 	return model:FindFirstChild("HumanoidRootPart")
@@ -10614,7 +11313,7 @@ hbConn = genv.RYU_HUB_TRACK_CONNECTION(RunService.Heartbeat:Connect(function(dt)
 	end
 
 	-- the training tool is only (re-)equipped once the TweenService trip has completed
-	if statFarmEnabled and QUEST_API.statReady and not QUEST_API.hoverLock then
+	if statFarmEnabled and QUEST_API.statReady and not QUEST_API.btRecoveryActive and not QUEST_API.hoverLock then
 		toolAccum += dt
 		if toolAccum >= 0.65 then
 			toolAccum = 0
@@ -11684,3 +12383,4 @@ if pendingResume then
 		end)
 	end)
 end
+end)()
