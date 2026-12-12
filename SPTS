@@ -16,6 +16,7 @@
 
 local Players = game:GetService("Players")
 local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
 local TweenService = game:GetService("TweenService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local TeleportService = game:GetService("TeleportService")
@@ -25,11 +26,16 @@ local player = Players.LocalPlayer
 local statusLog, Invis, startInvisibleWorker, setESPEnabled
 local startSelectedAreaTween, stopSelectedAreaTween
 local Hop, Rejoin
-local ManualTweenState = {Active = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil}
+local ManualTweenState = {Active = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil}
+local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
+local naturalFlightMode = false
 local selectedTrainingArea = nil
 
--- Single-instance cleanup: remove old UI, previews, and tracked connections.
+-- Single-instance cleanup: stop any movement/held flight key from the previous run first.
 local genv = (type(getgenv) == "function" and getgenv()) or _G
+if type(genv.RYU_NEARBY_STOP_MOVEMENT) == "function" then
+    pcall(genv.RYU_NEARBY_STOP_MOVEMENT)
+end
 
 -- A one-time position snapshot may be carried by the executor's teleport queue.
 -- Consume it immediately so it cannot accidentally be reused on a later transfer.
@@ -474,6 +480,101 @@ local function getLivingPosition(character)
     return root.Position
 end
 
+-- Natural-flight input helpers. The mode uses the game's own double-Space flight input,
+-- then steers with a held W input while the camera aims toward the selected destination.
+-- It does not set the character CFrame, create body movers, or enable noclip.
+local function getExecutorFlightBackend()
+    local keyDown = (type(genv.keypress) == "function" and genv.keypress) or (type(_G.keypress) == "function" and _G.keypress)
+    local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease) or (type(_G.keyrelease) == "function" and _G.keyrelease)
+    if type(keyDown) == "function" and type(keyUp) == "function" then
+        return {Kind = "ExecutorKeyInput", KeyDown = keyDown, KeyUp = keyUp}
+    end
+    return nil
+end
+
+local function getNaturalFlightBackend()
+    -- Prefer the executor's keypress/keyrelease pair when it exists; use VIM as a fallback.
+    local executorBackend = getExecutorFlightBackend()
+    if executorBackend then return executorBackend end
+    local okVim, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+    if okVim and vim and type(vim.SendKeyEvent) == "function" then
+        return {Kind = "VirtualInputManager", Service = vim}
+    end
+    return nil
+end
+
+local FLIGHT_KEYCODES = {
+    Space = {Enum = Enum.KeyCode.Space, Virtual = 0x20},
+    W = {Enum = Enum.KeyCode.W, Virtual = 0x57},
+}
+
+local function sendNaturalFlightKey(keyName, isDown)
+    local keyInfo = FLIGHT_KEYCODES[keyName]
+    if not keyInfo then return false end
+    local backend = NaturalFlightState.PressedKeys[keyName] or NaturalFlightState.Backend or getNaturalFlightBackend()
+    if not backend then return false end
+    local ok = false
+    if backend.Kind == "VirtualInputManager" then
+        ok = pcall(function() backend.Service:SendKeyEvent(isDown == true, keyInfo.Enum, false, game) end)
+        if not ok and not isDown then
+            -- A failed VIM release must not prevent trying the executor's release API.
+            local fallback = getExecutorFlightBackend()
+            if fallback then
+                ok = pcall(fallback.KeyUp, keyInfo.Virtual)
+                if ok then backend = fallback end
+            end
+        elseif not ok and isDown then
+            local fallback = getExecutorFlightBackend()
+            if fallback then
+                ok = pcall(fallback.KeyDown, keyInfo.Virtual)
+                if ok then backend = fallback end
+            end
+        end
+    elseif backend.Kind == "ExecutorKeyInput" then
+        local fn = isDown and backend.KeyDown or backend.KeyUp
+        ok = pcall(fn, keyInfo.Virtual)
+    end
+    if isDown and ok then
+        NaturalFlightState.PressedKeys[keyName] = backend
+        NaturalFlightState.Backend = backend
+    elseif not isDown and ok then
+        NaturalFlightState.PressedKeys[keyName] = nil
+    end
+    return ok
+end
+
+local function releaseNaturalFlightControls(restoreCamera)
+    local pressedNames = {}
+    for keyName in pairs(NaturalFlightState.PressedKeys) do
+        table.insert(pressedNames, keyName)
+    end
+    for _, keyName in ipairs(pressedNames) do
+        pcall(sendNaturalFlightKey, keyName, false)
+    end
+    table.clear(NaturalFlightState.PressedKeys)
+    if NaturalFlightState.AimConnection then
+        pcall(function() NaturalFlightState.AimConnection:Disconnect() end)
+        NaturalFlightState.AimConnection = nil
+    end
+    if restoreCamera and NaturalFlightState.Camera and NaturalFlightState.Camera.Parent and NaturalFlightState.CameraRotation then
+        pcall(function()
+            local camera = NaturalFlightState.Camera
+            camera.CFrame = CFrame.new(camera.CFrame.Position) * NaturalFlightState.CameraRotation
+        end)
+    end
+    NaturalFlightState.Camera = nil
+    NaturalFlightState.CameraRotation = nil
+    NaturalFlightState.Backend = nil
+    NaturalFlightState.Active = false
+end
+
+local function tapNaturalFlightKey(keyName)
+    if not sendNaturalFlightKey(keyName, true) then return false end
+    task.wait(0.09)
+    sendNaturalFlightKey(keyName, false)
+    return true
+end
+
 -- One-shot Auto Tween: moves only to the selected training coordinate; it never starts a farm.
 -- Direct routes are checked first; blocked routes are rejected instead of clipping through map geometry.
 stopSelectedAreaTween = function(message, quiet)
@@ -481,13 +582,18 @@ stopSelectedAreaTween = function(message, quiet)
     local activeTween = ManualTweenState.Tween
     ManualTweenState.Tween = nil
     ManualTweenState.Active = false
+    ManualTweenState.Mode = nil
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
     if activeTween then pcall(function() activeTween:Cancel() end) end
+    releaseNaturalFlightControls(true)
     if tweenStatusLabel and tweenStatusLabel.Parent then
         tweenStatusLabel.Text = message or "Movement stopped."
         tweenStatusLabel.TextColor3 = C.sub
     end
     if not quiet and message then pushLog(message) end
+end
+genv.RYU_NEARBY_STOP_MOVEMENT = function()
+    if stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a new script instance started.", true) end
 end
 
 startSelectedAreaTween = function(area)
@@ -543,6 +649,129 @@ startSelectedAreaTween = function(area)
     local serial = ManualTweenState.Serial
     ManualTweenState.Active = true
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = character, humanoid, root
+
+    if naturalFlightMode then
+        local backend = getNaturalFlightBackend()
+        if not backend then
+            ManualTweenState.Active = false
+            ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+            ManualTweenState.Mode = nil
+            tweenStatusLabel.Text = "Natural Flight unavailable: this executor has no keyboard-input support. Turn this mode OFF to use Smooth Tween."
+            tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+            return false
+        end
+        ManualTweenState.Mode = "NaturalFlight"
+        NaturalFlightState.Active = true
+        NaturalFlightState.Backend = backend
+        tweenStatusLabel.Text = "Natural Flight: double-Space takeoff starting..."
+        tweenStatusLabel.TextColor3 = C.accent
+        pushLog("Natural Flight started: " .. area.Name .. ".")
+
+        task.spawn(function()
+            local okRun, runError = xpcall(function()
+                -- Start from the ground so the two simulated taps always mean jump, then mid-air flight.
+                if humanoid.FloorMaterial == Enum.Material.Air then
+                    error("Start Natural Flight while standing on the ground; it performs both Space taps itself.")
+                end
+                -- First Space jump, then wait until the avatar is genuinely airborne before the second tap.
+                if not tapNaturalFlightKey("Space") then error("Could not send the first Space input.") end
+                local airborneDeadline = os.clock() + 1.8
+                local airborne = false
+                while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial and os.clock() < airborneDeadline do
+                    local state = humanoid:GetState()
+                    if humanoid.FloorMaterial == Enum.Material.Air
+                        or state == Enum.HumanoidStateType.Freefall
+                        or (state == Enum.HumanoidStateType.Jumping and root.AssemblyLinearVelocity.Y > 1) then
+                        airborne = true
+                        break
+                    end
+                    task.wait(0.04)
+                end
+                if not airborne then error("Takeoff was not detected. Try the in-game double-Space flight once manually, then retry.") end
+                if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then return end
+                if not tapNaturalFlightKey("Space") then error("Could not send the second Space input.") end
+                task.wait(0.4)
+
+                if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then return end
+                local camera = workspace.CurrentCamera
+                if not camera then error("Camera is unavailable.") end
+                NaturalFlightState.Camera = camera
+                NaturalFlightState.CameraRotation = camera.CFrame - camera.CFrame.Position
+
+                NaturalFlightState.AimConnection = RunService.RenderStepped:Connect(function()
+                    if not NaturalFlightState.Active or not isCurrent() or ManualTweenState.Serial ~= serial then return end
+                    local currentCamera = workspace.CurrentCamera
+                    local currentRoot = getRoot(player.Character)
+                    if not currentCamera or not currentRoot then return end
+                    local aim = destination - currentRoot.Position
+                    if aim.Magnitude > 1 then
+                        local direction = aim.Unit
+                        local up = math.abs(direction:Dot(Vector3.yAxis)) > 0.985 and Vector3.zAxis or Vector3.yAxis
+                        currentCamera.CFrame = CFrame.lookAt(currentCamera.CFrame.Position, currentCamera.CFrame.Position + direction, up)
+                    end
+                end)
+
+                if not sendNaturalFlightKey("W", true) then error("Could not hold W for forward flight.") end
+                tweenStatusLabel.Text = "Natural Flight active • camera aiming + W steering to " .. area.Name .. "."
+                tweenStatusLabel.TextColor3 = C.accent
+
+                local startedAt = os.clock()
+                local timeout = math.clamp(distance / 25 + 25, 30, 420)
+                local bestDistance = (destination - root.Position).Magnitude
+                local lastProgressAt = os.clock()
+                while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial do
+                    if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
+                        error("Character died or respawned during Natural Flight.")
+                    end
+                    local remaining = destination - root.Position
+                    local remainingDistance = remaining.Magnitude
+                    if remainingDistance <= 14 then break end
+                    if os.clock() - startedAt > timeout then error("Natural Flight timed out before reaching the destination.") end
+                    if remainingDistance < bestDistance - 2 then
+                        bestDistance = remainingDistance
+                        lastProgressAt = os.clock()
+                    elseif os.clock() - lastProgressAt > 12 then
+                        error("No flight progress detected. The game's flight controls may differ from the expected double-Space + W behavior.")
+                    end
+                    if remainingDistance > 3 then
+                        local blocked = workspace:Raycast(root.Position, remaining, rayParams)
+                        if blocked then
+                            error("Flight route blocked by " .. tostring(blocked.Instance.Name) .. "; stopped without noclip.")
+                        end
+                    end
+                    task.wait(0.2)
+                end
+            end, debug.traceback)
+
+            if ManualTweenState.Serial == serial then
+                releaseNaturalFlightControls(true)
+                ManualTweenState.Active = false
+                ManualTweenState.Mode = nil
+                ManualTweenState.Tween = nil
+                ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+                if okRun and isCurrent() then
+                    local finalRoot = getRoot(player.Character)
+                    if finalRoot and (finalRoot.Position - destination).Magnitude <= 18 then
+                        tweenStatusLabel.Text = "Natural Flight arrived at " .. area.Name .. ". No farming was started."
+                        tweenStatusLabel.TextColor3 = Color3.fromRGB(120, 220, 155)
+                        pushLog("Natural Flight finished: " .. area.Name .. ".")
+                    elseif isCurrent() then
+                        tweenStatusLabel.Text = "Natural Flight stopped before reaching the destination."
+                        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+                    end
+                elseif isCurrent() then
+                    local message = tostring(runError)
+                    local shortMessage = string.match(message, "([^\n]+)") or message
+                    tweenStatusLabel.Text = "Natural Flight stopped: " .. string.sub(shortMessage, 1, 115)
+                    tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+                    pushLog("Natural Flight stopped: " .. string.sub(shortMessage, 1, 120))
+                end
+            end
+        end)
+        return true
+    end
+
+    ManualTweenState.Mode = "SmoothTween"
     local duration = math.clamp(distance / 65, 1.5, 300)
     local targetCFrame = CFrame.new(destination, destination + root.CFrame.LookVector)
     local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
@@ -577,6 +806,7 @@ startSelectedAreaTween = function(area)
         if ManualTweenState.Serial == serial then
             ManualTweenState.Tween = nil
             ManualTweenState.Active = false
+            ManualTweenState.Mode = nil
             ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
             if completed and isCurrent() then
                 local finalRoot = getRoot(player.Character)
@@ -1265,7 +1495,7 @@ end
 track(areaSearchBox:GetPropertyChangedSignal("Text"):Connect(refreshAreaRows))
 refreshAreaRows()
 
-local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 94), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 126), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(tweenControlsCard, 14)
 border(tweenControlsCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "MOVEMENT CONTROLS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
@@ -1273,7 +1503,22 @@ local tweenSelectedButton = make("TextButton", {Position = UDim2.fromOffset(13, 
 round(tweenSelectedButton, 9)
 local stopSelectedButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, tweenControlsCard)
 round(stopSelectedButton, 9)
-local tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 67), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. No movement active.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT MODE: OFF  •  DOUBLE SPACE + W", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
+round(naturalFlightToggleButton, 7)
+local tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Smooth Tween mode selected.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+naturalFlightToggleButton.Activated:Connect(function()
+    if ManualTweenState.Active then
+        tweenStatusLabel.Text = "Stop the current movement before changing its mode."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return
+    end
+    naturalFlightMode = not naturalFlightMode
+    naturalFlightToggleButton.Text = naturalFlightMode and "NATURAL FLIGHT MODE: ON  •  DOUBLE SPACE + W" or "NATURAL FLIGHT MODE: OFF  •  DOUBLE SPACE + W"
+    naturalFlightToggleButton.BackgroundColor3 = naturalFlightMode and C.pillOn or C.btnIdle
+    naturalFlightToggleButton.TextColor3 = naturalFlightMode and C.text or C.sub
+    tweenStatusLabel.Text = naturalFlightMode and "Natural Flight selected. Camera aims at destination while W is held." or "Smooth Tween mode selected."
+    tweenStatusLabel.TextColor3 = naturalFlightMode and C.accent or C.sub
+end)
 tweenSelectedButton.Activated:Connect(function()
     if startSelectedAreaTween then startSelectedAreaTween(selectedTrainingArea) end
 end)
@@ -1837,6 +2082,7 @@ end)
 -- Safe cleanup if the UI is destroyed or the script is re-executed.
 gui.Destroying:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Script unloaded.", true) end
+    if genv.RYU_NEARBY_STOP_MOVEMENT then genv.RYU_NEARBY_STOP_MOVEMENT = nil end
     ReturnState.Cancelled = true
     if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
     if genv.RYU_NEARBY_GUI == gui then genv.RYU_NEARBY_GUI = nil end
