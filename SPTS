@@ -32,7 +32,50 @@ local statusLog, Invis, startInvisibleWorker
 local startSelectedAreaTween, stopSelectedAreaTween
 local tweenStatusLabel, npcTweenStatusLabel, npcModeLabel, activeMovementStatusLabel
 local Hop, Rejoin
-local LT = {
+local LT
+LT = {
+    TransferLock = {Owner = nil, Generation = 0, InFlight = false, StartedAt = nil},
+    acquireTransferLock = function(owner)
+        local lock = LT.TransferLock
+        if lock.Owner ~= nil or lock.InFlight then return nil end
+        lock.Generation += 1
+        lock.Owner = owner
+        lock.StartedAt = os.clock()
+        return lock.Generation
+    end,
+    releaseTransferLock = function(owner, generation)
+        local lock = LT.TransferLock
+        if lock.Owner ~= owner then return false end
+        if generation ~= nil and lock.Generation ~= generation then return false end
+        lock.Owner = nil
+        lock.InFlight = false
+        lock.StartedAt = nil
+        return true
+    end,
+    clearTransferLock = function()
+        local lock = LT.TransferLock
+        lock.Generation += 1
+        lock.Owner = nil
+        lock.InFlight = false
+        lock.StartedAt = nil
+    end,
+    markTransferInFlight = function()
+        local lock = LT.TransferLock
+        if lock.Owner == nil then
+            lock.Generation += 1
+            lock.Owner = "external"
+            lock.StartedAt = os.clock()
+        end
+        lock.InFlight = true
+        return lock.Generation, lock.Owner
+    end,
+    isTransferBusy = function()
+        local lock = LT.TransferLock
+        return lock.Owner ~= nil or lock.InFlight
+            or (Hop ~= nil and Hop.Busy == true)
+            or (Rejoin ~= nil and (Rejoin.Running == true or Rejoin.Requested == true))
+    end,
+    isPlayerNearRoute = nil,
     eventHistory = {},
     dashboardState = {
         Movement = "Idle", Target = "None", Distance = "—", Speed = "—",
@@ -42,7 +85,7 @@ local LT = {
     equipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."},
     autoTweenNpcRequestSerial = 0,
     -- One monitor enforces the selected training destination while Training Auto TWEEN is ON.
-    trainingAreaGuard = {Paused = false, OutsideSince = nil, LastAttemptAt = nil, LastTargetName = nil, TransferPending = false, EquipmentBusySerial = 0, Running = false},
+    trainingAreaGuard = {Paused = false, OutsideSince = nil, LastAttemptAt = nil, LastTargetName = nil, TransferPending = false, EquipmentBusySerial = 0, Running = false, ManualMoveGraceUntil = 0},
 }
 local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, TargetType = nil, AutoTargetType = nil, Auto = false, NoclipOriginal = nil, NoclipUntil = nil, NoclipAddedConnection = nil}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
@@ -277,7 +320,9 @@ LUCIFERS_THRALL_LOGO_IMAGE = resolveLucifersThrallLogo()
 
 -- Only settings needed by the remaining features.
 local CONFIG = {
-    CONFIG_VERSION = 4,
+    CONFIG_VERSION = 5,
+    SAFE_FLIGHT_MODE = true, -- default strict mode: no blind route fallback and no emergency noclip
+    AUTO_TWEEN_RETURN_DISTANCE = 8,
     AUTO_HOP_ENABLED = false,
     AUTO_HOP_RADIUS = 120,
     AUTO_HOP_IGNORE_FRIENDS = true,
@@ -334,6 +379,11 @@ local function loadConfig()
     if type(data.AUTO_HOP_IGNORE_FRIENDS) == "boolean" then CONFIG.AUTO_HOP_IGNORE_FRIENDS = data.AUTO_HOP_IGNORE_FRIENDS end
     if type(data.AUTO_REJOIN) == "boolean" then CONFIG.AUTO_REJOIN = data.AUTO_REJOIN end
     if type(data.AUTO_RETURN_POSITION) == "boolean" then CONFIG.AUTO_RETURN_POSITION = data.AUTO_RETURN_POSITION end
+    if type(data.SAFE_FLIGHT_MODE) == "boolean" then CONFIG.SAFE_FLIGHT_MODE = data.SAFE_FLIGHT_MODE end
+    local autoReturnDistance = tonumber(data.AUTO_TWEEN_RETURN_DISTANCE)
+    if autoReturnDistance then
+        CONFIG.AUTO_TWEEN_RETURN_DISTANCE = math.clamp(math.floor(autoReturnDistance + 0.5), 7, 40)
+    end
     if type(data.AUTO_INVISIBLE) == "boolean" then CONFIG.AUTO_INVISIBLE = data.AUTO_INVISIBLE end
     -- Version 2 is the first build that makes the new area-based auto-equip flow
     -- the default. Ignore an older OFF value once; later v2 changes are persisted.
@@ -1529,7 +1579,7 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
     local alreadyApplied = previous and previous.Character == character and previous.Request == rule.Request and previous.Level == level
     if alreadyApplied then
         if not rule.Tool or (weightTool and weightTool.Parent == character) then
-            return true, rule.Label .. " " .. level .. " already active for " .. area.Group .. "."
+            return true, rule.Label .. " " .. level .. " was already REQUESTED for this character in this session; server acceptance and actual activation are unconfirmed."
         end
     end
 
@@ -1544,9 +1594,12 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
         remote:FireServer({rule.Request, level})
     end)
     if not okFire then return false, "Could not send " .. rule.Request .. ": " .. tostring(fireError) end
-    appliedWeightState[area.Group] = {Character = character, Request = rule.Request, Level = level}
+    appliedWeightState[area.Group] = {
+        Character = character, Request = rule.Request, Level = level,
+        Status = "REQUESTED", RequestedAt = os.clock(),
+    }
 
-    local note = autoLevelNote .. rule.Label .. " " .. level .. " request sent (tool verified where applicable; server acceptance is not confirmed by this client)."
+    local note = autoLevelNote .. rule.Label .. " " .. level .. " REQUEST SENT • UNCONFIRMED (tool verified where applicable; this client cannot confirm server acceptance or actual activation)."
     if area.Group == "PSY" then
         note = note .. " Note: the reference source has only a generic Leg Weight request; it does not document a PSY-specific weight bonus."
     end
@@ -1571,8 +1624,12 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
         return ok, message
     end
     if not area or not area.Group then
-        LT.setEquipmentDashboard("NPC", area and area.Name or "NPC destination", "NOT APPLICABLE", "No training tool required", "No training weight applied", "NPC movement only. No training tool/weight is applied for NPC locations.", C.sub)
-        return true, "NPC destination: no training tool or weight applied."
+        local destinationKind = area and area.Name == "Previous Position" and "RETURN" or "NPC"
+        local detail = destinationKind == "RETURN"
+            and "Previous-position recovery uses Natural Flight. No training tool or weight is applied."
+            or "NPC movement only. No training tool/weight is applied for NPC locations."
+        LT.setEquipmentDashboard(destinationKind, area and area.Name or (destinationKind .. " destination"), "NOT APPLICABLE", "No training tool required", "No training weight applied", detail, C.sub)
+        return true, destinationKind .. " destination: no training tool or weight applied."
     end
     LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
     local group = area.Group
@@ -1591,7 +1648,12 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     local okTool, toolMessage = equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, okWeight)
     local combined = toolMessage .. " " .. weightMessage
     local okFinal = okTool and okWeight
-    LT.setEquipmentDashboard(area.Group, area.Name, okFinal and "LOCAL CHECK PASSED" or "CHECK FAILED", toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
+    local weightTextLower = string.lower(tostring(weightMessage))
+    local weightUnconfirmed = string.find(weightTextLower, "request sent", 1, true) ~= nil
+        or string.find(weightTextLower, "already requested", 1, true) ~= nil
+    local finalStatus = not okFinal and "CHECK FAILED"
+        or (weightUnconfirmed and "LOCAL TOOLS CHECKED • WEIGHT UNCONFIRMED" or "LOCAL CHECK PASSED")
+    LT.setEquipmentDashboard(area.Group, area.Name, finalStatus, toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
     if not okTool then
         return finishEquipment(false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage))
     end
@@ -1723,7 +1785,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
         return false
     end
-    if (Hop and Hop.Busy) or (Rejoin and Rejoin.Running) then
+    if LT.isTransferBusy() or (Hop and Hop.Busy) or (Rejoin and (Rejoin.Running or Rejoin.Requested)) then
         statusTarget.Text = "Cannot start during a server transfer or rejoin."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
         return false
@@ -1821,7 +1883,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
             local rayParams = RaycastParams.new()
             rayParams.FilterType = Enum.RaycastFilterType.Exclude
             rayParams.FilterDescendantsInstances = {character}
-            rayParams.IgnoreWater = true
+            rayParams.IgnoreWater = destinationType ~= "RETURN"
             pcall(function() rayParams.RespectCanCollide = true end)
 
             statusTarget.Text = "Preparing 3D flight route to " .. area.Name .. "..."
@@ -1832,6 +1894,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
             if type(route) ~= "table" or #route == 0 then
                 route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
                 routeMode = "FlightBestEffort"
+            end
+            if CONFIG.SAFE_FLIGHT_MODE == true and routeMode == "FlightBestEffort" then
+                error("Strict Safe Flight stopped before takeoff: no fully collision-clear route was found" .. (blockingName and (" around " .. tostring(blockingName)) or "."))
             end
 
             -- Natural Flight is the only movement mode exposed in this build.
@@ -2005,6 +2070,13 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 end
 
                 local now = os.clock()
+                if destinationType == "RETURN" and (ReturnState.Cancelled or ReturnState.CancelRequested or not CONFIG.AUTO_RETURN_POSITION) then
+                    error("Previous-position return cancelled because its option was turned OFF.")
+                end
+                if destinationType == "RETURN" and LT.isPlayerNearRoute
+                    and LT.isPlayerNearRoute(root.Position, 80) then
+                    error("Previous-position return stopped: another player entered the 80-stud movement safety radius.")
+                end
                 if ManualTweenState.NoclipOriginal and ManualTweenState.NoclipUntil and now >= ManualTweenState.NoclipUntil then
                     LT.restoreTemporaryMovementNoclip("emergency wall-clearance window ended")
                     statusTarget.Text = "WALL CLEARANCE ENDED • normal collisions restored • continuing route..."
@@ -2113,6 +2185,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                         buildNaturalFlightRoute, character, root, destination, rayParams
                     )
                     if replanOk and type(replannedRoute) == "table" and #replannedRoute > 0 then
+                        if CONFIG.SAFE_FLIGHT_MODE == true and replanMode == "FlightBestEffort" then
+                            error("Strict Safe Flight stopped: a refreshed collision-clear route could not be found" .. (replanBlocker and (" around " .. tostring(replanBlocker)) or "."))
+                        end
                         route = replannedRoute
                         waypointIndex = 1
                         flightTargetPosition = route[1].Position
@@ -2121,6 +2196,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                         statusTarget.TextColor3 = C.accent
                         pushLog("Movement recovery " .. tostring(stallRecoveryCount) .. " for " .. area.Name .. (replanBlocker and (" around " .. tostring(replanBlocker)) or "") .. ".")
                     else
+                        if CONFIG.SAFE_FLIGHT_MODE == true then
+                            error("Strict Safe Flight stopped: route recalculation failed; no blind direct fallback was attempted.")
+                        end
                         route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
                         waypointIndex = 1
                         flightTargetPosition = destination
@@ -2134,7 +2212,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                     -- still blocks the direct line. The character's original collision
                     -- values are restored automatically after a short 1.7s pulse.
                     local noclipMotionCondition = readFlightCondition()
-                    if stallRecoveryCount >= 2 and noclipPulseCount < 3
+                    if CONFIG.SAFE_FLIGHT_MODE ~= true and stallRecoveryCount >= 2 and noclipPulseCount < 3
                         and (os.clock() - lastNoclipAt) >= 8
                         and not ManualTweenState.NoclipOriginal
                         and (noclipMotionCondition == "Flying" or noclipMotionCondition == "Airborne") then
@@ -2209,14 +2287,16 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 local finalRoot = getRoot(player.Character)
                 local finalDistance = finalRoot and (finalRoot.Position - destination).Magnitude or math.huge
                 if finalDistance <= AREA_ARRIVAL_RADIUS then
+                    -- RETURN uses this verifier only to update the dashboard to NOT APPLICABLE;
+                    -- its no-Group branch never equips tools or sends weight requests.
                     local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
-                    statusTarget.Text = "ARRIVED • " .. area.Name .. " • " .. equipMessage
+                    statusTarget.Text = (destinationType == "RETURN" and "RETURNED • " or "ARRIVED • ") .. area.Name .. " • " .. equipMessage
                     statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
-                    LT.dashboardState.Movement = "Arrived"
+                    LT.dashboardState.Movement = destinationType == "RETURN" and "Returned to previous position" or "Arrived"
                     LT.dashboardState.Target = area.Name
                     LT.dashboardState.Distance = string.format("%.1f studs", finalDistance)
                     LT.dashboardState.Speed = "0 studs/s"
-                    pushLog("Flight arrived at " .. area.Name .. ". Equipment: " .. equipMessage)
+                    pushLog((destinationType == "RETURN" and "Returned to previous position " or "Flight arrived at ") .. area.Name .. ". " .. equipMessage)
                 else
                     statusTarget.Text = string.format("Flight ended %.0f studs from %s; arrival not verified.", finalDistance, area.Name)
                     statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -2246,16 +2326,40 @@ local friendCache = {}
 local function isFriend(other)
     if not CONFIG.AUTO_HOP_IGNORE_FRIENDS then return false end
     if not other or not other.UserId then return true end
+    local userId = other.UserId
     local now = os.clock()
-    local cached = friendCache[other.UserId]
-    if cached and now < cached.ExpiresAt then return cached.Value end
-    local ok, result = pcall(function() return player:IsFriendsWith(other.UserId) end)
-    if ok and type(result) == "boolean" then
-        friendCache[other.UserId] = {Value = result, ExpiresAt = now + 60}
-        return result
+    local cached = friendCache[userId]
+    if cached then
+        if cached.Status == "pending" then return true end -- fail closed while lookup runs
+        if now < (cached.ExpiresAt or 0) then return cached.Value == true end
+        friendCache[userId] = nil
     end
-    -- Fail closed: if friend lookup fails, don't trigger a hop for that player.
-    friendCache[other.UserId] = {Value = true, ExpiresAt = now + 10}
+
+    -- IsFriendsWith may yield on the network. Run it out-of-band so nearby scans
+    -- continue at 10 Hz; unknown users are treated as friends until verified.
+    local record = {Value = true, Status = "pending", ExpiresAt = math.huge, StartedAt = now}
+    friendCache[userId] = record
+    task.spawn(function()
+        local ok, result = pcall(function() return player:IsFriendsWith(userId) end)
+        if friendCache[userId] ~= record or record.Status ~= "pending" then return end
+        if ok and type(result) == "boolean" then
+            record.Value = result
+            record.Status = "ready"
+            record.ExpiresAt = os.clock() + 60
+        else
+            -- Fail closed on lookup errors and retry only after a short cache window.
+            record.Value = true
+            record.Status = "failed"
+            record.ExpiresAt = os.clock() + 10
+        end
+    end)
+    task.delay(12, function()
+        if friendCache[userId] == record and record.Status == "pending" then
+            record.Value = true
+            record.Status = "failed"
+            record.ExpiresAt = os.clock() + 10
+        end
+    end)
     return true
 end
 local function findNearestPlayer()
@@ -2548,14 +2652,33 @@ end)
 local safetyCard = makeCard(3, "REJOIN, RETURN & INVISIBILITY", 194)
 local setAutoRejoin
 setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joining and queues this script to reload after teleport (executor support required).", CONFIG.AUTO_REJOIN, function(value)
-    CONFIG.AUTO_REJOIN = value
+    CONFIG.AUTO_REJOIN = value == true
+    if not CONFIG.AUTO_REJOIN and Rejoin then
+        Rejoin.Requested = false
+        if Rejoin.TransferToken then
+            if LT.TransferLock.Owner == "rejoin" and not LT.TransferLock.InFlight then
+                LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+            end
+            if LT.TransferLock.Generation ~= Rejoin.TransferToken or LT.TransferLock.Owner ~= "rejoin" then
+                Rejoin.TransferToken = nil
+            end
+        end
+        pushLog("Auto Rejoin disabled; pending retries were cleared.")
+    end
     saveConfig()
 end)
-local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previous Position", "After a server hop, returns slowly only if the route is clear and no players are within 200 studs. Starts OFF.", CONFIG.AUTO_RETURN_POSITION, function(value)
-    CONFIG.AUTO_RETURN_POSITION = value
-    if not value then
+local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previous Position", "After a server hop, returns with Natural Flight only when the saved spot and route pass safety checks. Starts OFF.", CONFIG.AUTO_RETURN_POSITION, function(value)
+    CONFIG.AUTO_RETURN_POSITION = value == true
+    if value then
+        ReturnState.Cancelled = false
+        ReturnState.CancelRequested = false
+        pushLog("Previous-position return enabled for the next eligible server transfer.")
+    else
         ReturnState.CancelRequested = true
         if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
+        if ManualTweenState.TargetType == "RETURN" and stopSelectedAreaTween then
+            stopSelectedAreaTween("Previous-position return disabled by user.", false)
+        end
         pushLog("Previous-position return disabled; any active return is stopping.")
     end
     saveConfig()
@@ -2699,7 +2822,7 @@ end))
 refreshAreaFilterButtons()
 refreshAreaRows()
 
-local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 174), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 258), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(tweenControlsCard, 14)
 border(tweenControlsCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "MOVEMENT CONTROLS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
@@ -2717,7 +2840,9 @@ naturalFlightToggleButton.TextColor3 = C.text
 naturalFlightToggleButton.Activated:Connect(function()
     naturalFlightMode = true
     scheduleSaveConfig()
-    tweenStatusLabel.Text = "Natural Flight is ON. TWEEN detects falling/flying, replans walls, and uses brief emergency noclip only after repeated stalls; STOP restores collisions and cancels."
+    tweenStatusLabel.Text = CONFIG.SAFE_FLIGHT_MODE
+        and "Natural Flight ON • Strict Safe Flight rejects blind routes and disables emergency noclip."
+        or "Natural Flight ON • emergency noclip is allowed only after repeated wall-stall recovery failures."
     tweenStatusLabel.TextColor3 = C.accent
     if npcModeLabel and npcModeLabel.Parent then
         npcModeLabel.Text = "Shared movement mode: NATURAL FLIGHT ONLY (walking disabled)."
@@ -2809,6 +2934,39 @@ setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO 
         saveConfig()
     end
 end)
+
+LT.setSafeFlightMode = makeToggleRow(tweenControlsCard, 170, "盾", "STRICT SAFE FLIGHT", "ON by default: stop when no clear route exists; never use emergency noclip or blind direct fallback.", CONFIG.SAFE_FLIGHT_MODE, function(value)
+    CONFIG.SAFE_FLIGHT_MODE = value == true
+    if value then
+        LT.restoreTemporaryMovementNoclip("Strict Safe Flight enabled")
+        if ManualTweenState.Active or ManualTweenState.Planning then
+            stopSelectedAreaTween("Movement stopped to apply Strict Safe Flight. Recheck the route before pressing TWEEN again.", false)
+            if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and LT.trainingAreaGuard then
+                LT.trainingAreaGuard.Paused = true
+                LT.trainingAreaGuard.OutsideSince = nil
+            end
+        end
+        pushLog("Strict Safe Flight enabled: blind route fallback and temporary noclip are disabled.")
+    else
+        pushLog("Strict Safe Flight disabled: emergency wall noclip may be used after repeated stalled-route recovery attempts.")
+    end
+    saveConfig()
+end)
+
+LT.returnDistanceLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 225), Size = UDim2.new(1, -112, 0, 25), BackgroundTransparency = 1, Text = "AUTO-RETURN DISTANCE  •  " .. tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) .. " STUDS", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
+LT.returnDistanceMinus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -78, 0, 221), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "−", TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, tweenControlsCard)
+LT.returnDistanceValue = make("TextLabel", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -43, 0, 226), Size = UDim2.fromOffset(28, 14), BackgroundTransparency = 1, Text = tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE), TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Center}, tweenControlsCard)
+LT.returnDistancePlus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 221), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, tweenControlsCard)
+round(LT.returnDistanceMinus, 6); round(LT.returnDistancePlus, 6)
+LT.changeAutoReturnDistance = function(delta)
+    CONFIG.AUTO_TWEEN_RETURN_DISTANCE = math.clamp((tonumber(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) or 8) + delta, 7, 40)
+    LT.returnDistanceLabel.Text = "AUTO-RETURN DISTANCE  •  " .. tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) .. " STUDS"
+    LT.returnDistanceValue.Text = tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE)
+    if LT.trainingAreaGuard then LT.trainingAreaGuard.OutsideSince = nil end
+    saveConfig()
+end
+LT.returnDistanceMinus.Activated:Connect(function() LT.changeAutoReturnDistance(-1) end)
+LT.returnDistancePlus.Activated:Connect(function() LT.changeAutoReturnDistance(1) end)
 
 do
 -- NPC destinations copied from Pasted text(4).txt CONFIG.NPC_FARM_SPOTS.
@@ -3156,7 +3314,7 @@ if LT.refreshDashboard then LT.refreshDashboard() end
 if player.Character then queuePreview(player.Character) end
 
 -- Public-server selection and nearby-triggered hop. HTTP failures safely fall back to Roblox matchmaking.
-Hop = {Busy = false, LastAt = -math.huge, Serial = 0, Recent = {}, Cooldown = 10}
+Hop = {Busy = false, LastAt = -math.huge, Serial = 0, Recent = {}, Cooldown = 10, TransferToken = nil}
 end -- WEIGHTS page scope
 
 do -- server hop, rejoin, invisibility and saved-position worker scope
@@ -3219,19 +3377,28 @@ local function pickOtherServer()
     if fallback and #fallback > 0 then return fallback[math.random(1, #fallback)] end
     return nil
 end
-Rejoin = {Running = false, Requested = false, Reason = "connection lost"}
+Rejoin = {Running = false, Requested = false, Reason = "connection lost", TransferToken = nil}
 local requestRejoin
 local function hopFailed(reason, serial)
     if not Hop.Busy or (serial and serial ~= Hop.Serial) then return end
     autoExecQueued = false
     Hop.Busy = false
+    LT.releaseTransferLock("hop", Hop.TransferToken)
+    Hop.TransferToken = nil
     -- Keep the original attempt time so failed attempts also respect the full cooldown.
     pushLog("Server hop failed: " .. tostring(reason))
     if CONFIG.AUTO_REJOIN and requestRejoin then task.delay(2, function() requestRejoin("nearby hop failed") end) end
 end
 local function doHop(reason)
-    if not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or Hop.Busy or (os.clock() - Hop.LastAt) < (Hop.Cooldown or 10) then return false end
+    if not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or ManualTweenState.Planning
+        or Hop.Busy or (Rejoin and (Rejoin.Running or Rejoin.Requested))
+        or LT.isTransferBusy() or (os.clock() - Hop.LastAt) < (Hop.Cooldown or 10) then
+        return false
+    end
+    local transferToken = LT.acquireTransferLock("hop")
+    if not transferToken then return false end
     Hop.Busy = true
+    Hop.TransferToken = transferToken
     Hop.Serial += 1
     local serial, originJob = Hop.Serial, tostring(game.JobId or "")
     Hop.LastAt = os.clock()
@@ -3241,6 +3408,11 @@ local function doHop(reason)
         if okCapture then returnSnapshot = captured end
     end
     pushLog("Nearby player detected: " .. tostring(reason) .. ". Selecting another server...")
+    task.delay(45, function()
+        if isCurrent() and Hop.Busy and Hop.Serial == serial and tostring(game.JobId or "") == originJob then
+            hopFailed("server selection or transfer produced no result after 45 seconds", serial)
+        end
+    end)
     task.spawn(function()
         local okPick, serverId = pcall(pickOtherServer)
         if not isCurrent() or not Hop.Busy or serial ~= Hop.Serial then return end
@@ -3253,66 +3425,115 @@ local function doHop(reason)
             okTeleport, err = pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
         end
         if not okTeleport then hopFailed(err, serial); return end
-        task.delay(45, function()
-            if isCurrent() and Hop.Busy and Hop.Serial == serial and tostring(game.JobId or "") == originJob then
-                hopFailed("no transfer result after 45 seconds", serial)
-            end
-        end)
     end)
     return true
 end
 
--- Auto Rejoin owns retries after a disconnect/failed transfer. It never competes with an active nearby hop.
+-- Auto Rejoin and Auto Hop share one exclusive transfer lock.
 requestRejoin = function(reason)
     if not isCurrent() or not CONFIG.AUTO_REJOIN then return end
-    if ManualTweenState.Active and stopSelectedAreaTween then stopSelectedAreaTween("Stopped because Auto Rejoin started.", true) end
-    if Hop.Busy then
-        Rejoin.Requested = true
-        Rejoin.Reason = tostring(reason or "connection lost")
+    -- Ignore duplicate disconnect/teleport notifications while this rejoin worker
+    -- already owns a live transfer or has a retry queued. This prevents an extra
+    -- retry from being appended to a transfer that is already underway.
+    if Rejoin.Running and (Rejoin.Requested or LT.TransferLock.Owner == "rejoin") then
         return
+    end
+    if ManualTweenState.Active or ManualTweenState.Planning then
+        if stopSelectedAreaTween then stopSelectedAreaTween("Stopped because Auto Rejoin started.", true) end
     end
     Rejoin.Requested = true
     Rejoin.Reason = tostring(reason or "connection lost")
+    if Hop.Busy or (LT.TransferLock.Owner ~= nil and LT.TransferLock.Owner ~= "rejoin") then return end
     if Rejoin.Running then return end
+
     Rejoin.Running = true
     task.spawn(function()
         local attempt = 0
         local delays = {3, 6, 12, 20, 30}
         while isCurrent() and CONFIG.AUTO_REJOIN do
-            if Hop.Busy then
-                task.wait(2)
+            if Hop.Busy or (LT.TransferLock.Owner ~= nil and LT.TransferLock.Owner ~= "rejoin") then
+                task.wait(1)
             elseif Rejoin.Requested then
-                Rejoin.Requested = false
-                attempt += 1
-                local originJob = tostring(game.JobId or "")
-                pushLog("Auto Rejoin attempt " .. tostring(attempt) .. ": " .. Rejoin.Reason)
-                queueAutoExecute("auto rejoin")
-                local okTeleport, err = pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
-                if not okTeleport then
-                    Rejoin.Requested = true
-                    Rejoin.Reason = "rejoin request failed: " .. tostring(err)
+                local transferToken = LT.acquireTransferLock("rejoin")
+                if not transferToken then
+                    task.wait(0.5)
                 else
-                    local elapsed = 0
-                    while elapsed < 45 and isCurrent() and CONFIG.AUTO_REJOIN and not Rejoin.Requested
-                        and tostring(game.JobId or "") == originJob do
-                        task.wait(1)
-                        elapsed += 1
-                    end
-                    if tostring(game.JobId or "") ~= originJob then break end
-                    if not Rejoin.Requested and isCurrent() and CONFIG.AUTO_REJOIN and elapsed >= 45 then
+                    Rejoin.TransferToken = transferToken
+                    Rejoin.Requested = false
+                    attempt += 1
+                    local originJob = tostring(game.JobId or "")
+                    pushLog("Auto Rejoin attempt " .. tostring(attempt) .. ": " .. Rejoin.Reason)
+                    queueAutoExecute("auto rejoin")
+                    local okTeleport, err = pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
+                    if not okTeleport then
+                        LT.releaseTransferLock("rejoin", transferToken)
+                        if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
                         Rejoin.Requested = true
-                        Rejoin.Reason = "rejoin timed out after 45 seconds"
+                        Rejoin.Reason = "rejoin request failed: " .. tostring(err)
+                    else
+                        task.delay(45, function()
+                            if isCurrent() and LT.TransferLock.Owner == "rejoin"
+                                and LT.TransferLock.Generation == transferToken
+                                and tostring(game.JobId or "") == originJob then
+                                LT.releaseTransferLock("rejoin", transferToken)
+                                if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
+                                if CONFIG.AUTO_REJOIN then
+                                    Rejoin.Requested = true
+                                    Rejoin.Reason = "rejoin timed out after 45 seconds"
+                                    if not Rejoin.Running then requestRejoin(Rejoin.Reason) end
+                                else
+                                    Rejoin.Requested = false
+                                end
+                            end
+                        end)
+                        local elapsed = 0
+                        while elapsed < 45 and isCurrent() and CONFIG.AUTO_REJOIN and not Rejoin.Requested
+                            and tostring(game.JobId or "") == originJob do
+                            task.wait(1)
+                            elapsed += 1
+                        end
+                        if tostring(game.JobId or "") ~= originJob then
+                            -- The new server should load a fresh copy; leave its transfer state alone.
+                            break
+                        end
+                        if tostring(game.JobId or "") == originJob and elapsed >= 45 then
+                            -- Timeout means this attempt did not complete; clear the lock even
+                            -- if Roblox had emitted Started but never changed servers.
+                            LT.releaseTransferLock("rejoin", transferToken)
+                            if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
+                            if isCurrent() and CONFIG.AUTO_REJOIN then
+                                Rejoin.Requested = true
+                                Rejoin.Reason = "rejoin timed out after 45 seconds"
+                            elseif not CONFIG.AUTO_REJOIN then
+                                Rejoin.Requested = false
+                            end
+                        elseif not LT.TransferLock.InFlight then
+                            LT.releaseTransferLock("rejoin", transferToken)
+                            if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
+                        end
                     end
-                end
-                if Rejoin.Requested then
-                    local waitSeconds = delays[math.min(attempt, #delays)]
-                    for _ = 1, waitSeconds do
-                        if not isCurrent() or not CONFIG.AUTO_REJOIN or Hop.Busy then break end
-                        task.wait(1)
+                    if Rejoin.Requested then
+                        local waitSeconds = delays[math.min(attempt, #delays)]
+                        for _ = 1, waitSeconds do
+                            if not isCurrent() or not CONFIG.AUTO_REJOIN or Hop.Busy
+                                or (LT.TransferLock.Owner ~= nil and LT.TransferLock.Owner ~= "rejoin") then break end
+                            task.wait(1)
+                        end
                     end
                 end
             else
                 task.wait(0.5)
+            end
+        end
+        -- Do not release a transfer already reported as started; its failure event or
+        -- 45-second watchdog owns cleanup. Clear only stale token references here.
+        if Rejoin.TransferToken then
+            if LT.TransferLock.Owner == "rejoin" and LT.TransferLock.Generation == Rejoin.TransferToken
+                and not LT.TransferLock.InFlight then
+                LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+            end
+            if LT.TransferLock.Owner ~= "rejoin" or LT.TransferLock.Generation ~= Rejoin.TransferToken then
+                Rejoin.TransferToken = nil
             end
         end
         Rejoin.Running = false
@@ -3326,8 +3547,17 @@ track(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, 
     autoExecQueued = false
     if Hop.Busy then
         hopFailed("teleport init failed: " .. tostring(message or result), Hop.Serial)
-    elseif CONFIG.AUTO_REJOIN and (not failedPlaceId or failedPlaceId == game.PlaceId) then
-        requestRejoin("teleport init failed: " .. tostring(message or result))
+    elseif LT.TransferLock.Owner == "rejoin" then
+        LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+        Rejoin.TransferToken = nil
+        Rejoin.Requested = CONFIG.AUTO_REJOIN == true
+        Rejoin.Reason = "teleport init failed: " .. tostring(message or result)
+        if CONFIG.AUTO_REJOIN and not Rejoin.Running then requestRejoin(Rejoin.Reason) end
+    else
+        LT.clearTransferLock()
+        if CONFIG.AUTO_REJOIN and (not failedPlaceId or failedPlaceId == game.PlaceId) then
+            requestRejoin("teleport init failed: " .. tostring(message or result))
+        end
     end
     -- Match the working full hub: restore the queue after a failed attempt, without stacking copies.
     task.delay(1, function()
@@ -3337,7 +3567,26 @@ end))
 track(player.OnTeleport:Connect(function(state, placeId)
     if not isCurrent() then return end
     if state == Enum.TeleportState.Started or state == Enum.TeleportState.RequestedFromServer then
+        local transferGeneration, transferOwner = LT.markTransferInFlight()
         if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = true end
+        if transferOwner == "external" then
+            -- External/server-initiated transfers have no Hop/Rejoin worker watchdog.
+            -- Release only this exact stale lock if the same server is still active 90s later.
+            local originJob = tostring(game.JobId or "")
+            task.delay(90, function()
+                local lock = LT.TransferLock
+                if isCurrent() and transferGeneration ~= nil
+                    and lock.Owner == "external" and lock.Generation == transferGeneration
+                    and tostring(game.JobId or "") == originJob then
+                    LT.releaseTransferLock("external", transferGeneration)
+                    if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+                    pushLog("External server transfer did not complete within 90 seconds; stale transfer lock released.")
+                    if CONFIG.AUTO_REJOIN and Rejoin and Rejoin.Requested and not Rejoin.Running and requestRejoin then
+                        requestRejoin(Rejoin.Reason or "external transfer timed out")
+                    end
+                end
+            end)
+        end
         if ManualTweenState.Active and stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a server transfer started.", true) end
         -- Covers transfers initiated outside this script as well as Auto Hop / Auto Rejoin.
         queueAutoExecute("teleport starting")
@@ -3348,8 +3597,17 @@ track(player.OnTeleport:Connect(function(state, placeId)
     autoExecQueued = false
     if Hop.Busy then
         hopFailed("teleport state failed", Hop.Serial)
-    elseif CONFIG.AUTO_REJOIN then
-        requestRejoin("teleport state failed" .. (placeId and " (place " .. tostring(placeId) .. ")" or ""))
+    elseif LT.TransferLock.Owner == "rejoin" then
+        LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+        Rejoin.TransferToken = nil
+        Rejoin.Requested = CONFIG.AUTO_REJOIN == true
+        Rejoin.Reason = "teleport state failed" .. (placeId and " (place " .. tostring(placeId) .. ")" or "")
+        if CONFIG.AUTO_REJOIN and not Rejoin.Running then requestRejoin(Rejoin.Reason) end
+    else
+        LT.clearTransferLock()
+        if CONFIG.AUTO_REJOIN then
+            requestRejoin("teleport state failed" .. (placeId and " (place " .. tostring(placeId) .. ")" or ""))
+        end
     end
 end))
 track(GuiService.ErrorMessageChanged:Connect(function(message)
@@ -3400,8 +3658,8 @@ startInvisibleWorker = function()
 end
 startInvisibleWorker()
 
--- Return to the last location after a queued server transfer. This is not a true spawn override:
--- Roblox spawns the character normally, then this optional routine uses a slow TweenService move.
+-- Previous-position recovery now reuses the same Natural Flight route planner and
+-- movement controller as Training/NPC TWEEN. No player CFrame TweenService travel is used.
 local function isReturnDestinationClear(targetPosition, radius)
     local radiusSquared = radius * radius
     for _, other in ipairs(Players:GetPlayers()) do
@@ -3418,7 +3676,7 @@ local function isReturnDestinationClear(targetPosition, radius)
     return true, nil
 end
 
-local function isPlayerNearRoute(position, radius)
+LT.isPlayerNearRoute = function(position, radius)
     local radiusSquared = radius * radius
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= player then
@@ -3433,8 +3691,12 @@ local function isPlayerNearRoute(position, radius)
 end
 
 local function restorePreviousPosition(targetPosition)
-    if not targetPosition or not CONFIG.AUTO_RETURN_POSITION then
+    local function finishReturn(message)
         ReturnState.Restoring = false
+        if message then pushLog(message) end
+    end
+    if not targetPosition or not CONFIG.AUTO_RETURN_POSITION then
+        finishReturn()
         return
     end
 
@@ -3444,7 +3706,7 @@ local function restorePreviousPosition(targetPosition)
     repeat
         if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
             or not CONFIG.AUTO_RETURN_POSITION or not gui.Parent then
-            ReturnState.Restoring = false
+            finishReturn("Previous-position return cancelled while waiting for the character.")
             return
         end
         character = player.Character
@@ -3455,8 +3717,7 @@ local function restorePreviousPosition(targetPosition)
     until os.clock() >= waitUntil
 
     if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")) then
-        pushLog("Return skipped: character did not finish loading.")
-        ReturnState.Restoring = false
+        finishReturn("Return skipped: character did not finish loading.")
         return
     end
 
@@ -3464,96 +3725,40 @@ local function restorePreviousPosition(targetPosition)
     task.wait(5)
     if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
         or not CONFIG.AUTO_RETURN_POSITION or player.Character ~= character then
-        ReturnState.Restoring = false
+        finishReturn("Previous-position return cancelled before movement.")
         return
     end
 
     local destinationClear, nearbyName = isReturnDestinationClear(targetPosition, 200)
     if not destinationClear then
-        pushLog("Return skipped: saved spot is occupied near " .. tostring(nearbyName) .. ".")
-        ReturnState.Restoring = false
+        finishReturn("Return skipped: saved spot is occupied near " .. tostring(nearbyName) .. ".")
         return
     end
 
-    local origin = root.Position
-    local offset = targetPosition - origin
-    local distance = offset.Magnitude
+    local distance = (targetPosition - root.Position).Magnitude
     if distance <= 12 then
-        pushLog("Already near your previous position.")
-        ReturnState.Restoring = false
+        finishReturn("Already near your previous position.")
         return
     end
     if distance > 3500 then
-        pushLog("Return skipped: saved spot is too far from this spawn (" .. math.floor(distance) .. " studs).")
-        ReturnState.Restoring = false
+        finishReturn("Return skipped: saved spot is too far from this spawn (" .. math.floor(distance) .. " studs).")
         return
     end
-
-    -- Only travel on a direct, unobstructed route. Never tween through walls or terrain.
-    local rayParams = RaycastParams.new()
-    rayParams.FilterType = Enum.RaycastFilterType.Exclude
-    rayParams.FilterDescendantsInstances = {character}
-    rayParams.IgnoreWater = false
-    pcall(function() rayParams.RespectCanCollide = true end)
-    local obstruction = raycastRoute(origin, targetPosition, rayParams)
-    if obstruction then
-        pushLog("Previous-position return skipped: direct return path is obstructed by " .. obstruction.Instance.Name .. ". Manual Training Areas/NPCs flight is separate.")
-        ReturnState.Restoring = false
-        return
-    end
-
     if humanoid.Health <= 0 or player.Character ~= character then
-        pushLog("Return cancelled: character changed or died.")
-        ReturnState.Restoring = false
+        finishReturn("Return cancelled: character changed or died.")
         return
     end
 
-    -- Keep movement gradual and stop if another player approaches during the return.
-    local duration = math.clamp(distance / 18, 2, 200)
-    local targetCFrame = CFrame.new(targetPosition, targetPosition + root.CFrame.LookVector)
-    local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
-    ReturnState.Tween = movement
-    pushLog("Returning to previous position carefully (" .. math.floor(distance) .. " studs).")
-    movement:Play()
-
-    while movement.PlaybackState == Enum.PlaybackState.Playing do
-        if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
-            or not CONFIG.AUTO_RETURN_POSITION or not gui.Parent
-            or player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
-            pcall(function() movement:Cancel() end)
-            if ReturnState.CancelRequested or not CONFIG.AUTO_RETURN_POSITION then
-                pushLog("Return stopped because the option was turned OFF.")
-            end
-            break
-        end
-        local remainingRoute = targetPosition - root.Position
-        if remainingRoute.Magnitude > 2 then
-            local newObstruction = raycastRoute(root.Position, targetPosition, rayParams)
-            if newObstruction then
-                pcall(function() movement:Cancel() end)
-                pushLog("Previous-position return stopped: its direct path became obstructed by " .. tostring(newObstruction.Instance.Name) .. ". Manual Training Areas/NPCs flight is separate.")
-                break
-            end
-        end
-        if isPlayerNearRoute(root.Position, 80) then
-            pcall(function() movement:Cancel() end)
-            pushLog("Return stopped: another player approached your route.")
-            break
-        end
-        task.wait(0.5)
+    -- Natural Flight performs full 3D obstruction checks and attempts clear detours.
+    -- Strict Safe Flight (default ON) stops if no collision-clear route is found.
+    ReturnState.Restoring = false -- startSelectedAreaTween owns the movement state from here
+    local returnTarget = {Name = "Previous Position", Position = targetPosition}
+    local started = startSelectedAreaTween(returnTarget, tweenStatusLabel, false, "RETURN")
+    if started then
+        pushLog("Returning to previous position with Natural Flight (" .. math.floor(distance) .. " studs).")
+    else
+        finishReturn("Previous-position return could not start; check movement/transfer status.")
     end
-
-    local completed = movement.PlaybackState == Enum.PlaybackState.Completed
-    if ReturnState.Tween == movement then ReturnState.Tween = nil end
-    if completed and isCurrent() and not ReturnState.Cancelled then
-        local finalRoot = getRoot(player.Character)
-        if finalRoot and (finalRoot.Position - targetPosition).Magnitude <= 15 then
-            pushLog("Returned to your previous position.")
-        else
-            pushLog("Return did not fully complete; the server may have corrected your position.")
-        end
-    end
-    ReturnState.Restoring = false
 end
 
 local hasSavedAutoTweenTarget = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or CONFIG.AUTO_TWEEN_NPC_ON_JOIN
@@ -3614,14 +3819,28 @@ local function startSavedAutoTweenOnJoin()
 end
 startSavedAutoTweenOnJoin()
 
--- Stay-at-selected-area guard. This is deliberately separate from the flight worker:
--- it never moves the character itself and only asks the existing Natural Flight TWEEN
--- routine to return after the character remains outside a small safety margin.
+-- Stay-at-selected-area guard. It asks the existing Natural Flight worker to return;
+-- it does not directly move the character. Manual movement input gets a short grace window.
+local userMovementKeys = {
+    [Enum.KeyCode.W] = true, [Enum.KeyCode.A] = true, [Enum.KeyCode.S] = true, [Enum.KeyCode.D] = true,
+    [Enum.KeyCode.Up] = true, [Enum.KeyCode.Down] = true, [Enum.KeyCode.Left] = true, [Enum.KeyCode.Right] = true,
+    [Enum.KeyCode.Space] = true,
+}
+track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if not isCurrent() or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then return end
+    if UserInputService:GetFocusedTextBox() then return end
+    local isManualMovement = userMovementKeys[input.KeyCode] == true
+        or input.UserInputType == Enum.UserInputType.Touch
+        or (input.UserInputType == Enum.UserInputType.Gamepad1 and input.KeyCode == Enum.KeyCode.Thumbstick1)
+    if isManualMovement then
+        LT.trainingAreaGuard.ManualMoveGraceUntil = os.clock() + 4
+        LT.trainingAreaGuard.OutsideSince = nil
+    end
+end))
 if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
     LT.trainingAreaGuard.Running = true
     task.spawn(function()
         local guard = LT.trainingAreaGuard
-        local triggerRadius = AREA_ARRIVAL_RADIUS + 2 -- 7 studs; 5-stud arrival + a small jitter margin
         local outsideHoldSeconds = 0.9
         local retryDelaySeconds = 12
         while isCurrent() and gui.Parent do
@@ -3636,20 +3855,39 @@ if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
                 local movementBusy = ManualTweenState.Active or ManualTweenState.Planning
                 local equipmentBusy = guard.EquipmentBusyUntil ~= nil and os.clock() < guard.EquipmentBusyUntil
                 local transferBusy = guard.TransferPending or ReturnState.Restoring or ReturnState.Tween ~= nil
-                    or (Hop and Hop.Busy) or (Rejoin and Rejoin.Running)
+                    or LT.isTransferBusy() or (Hop and Hop.Busy) or (Rejoin and (Rejoin.Running or Rejoin.Requested))
 
                 if not characterReady or movementBusy or equipmentBusy or transferBusy then
                     guard.OutsideSince = nil
                 else
+                    local keyboardMovementHeld = false
+                    for keyCode in pairs(userMovementKeys) do
+                        local okKey, isDown = pcall(function() return UserInputService:IsKeyDown(keyCode) end)
+                        if okKey and isDown then
+                            keyboardMovementHeld = true
+                            break
+                        end
+                    end
+                    local directionalInputActive = keyboardMovementHeld
+                        or (humanoid.MoveDirection.Magnitude > 0.1)
+                    if directionalInputActive then
+                        -- MoveDirection also covers sustained touch joystick and gamepad movement.
+                        guard.ManualMoveGraceUntil = os.clock() + 1.0
+                        guard.OutsideSince = nil
+                    end
                     if guard.LastTargetName ~= target.Name then
                         guard.LastTargetName = target.Name
                         guard.OutsideSince = nil
                     end
+                    local now = os.clock()
+                    local triggerRadius = math.clamp(tonumber(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) or 8, 7, 40)
+                    local manualGraceActive = now < (guard.ManualMoveGraceUntil or 0)
                     local distance = (root.Position - target.Position).Magnitude
-                    if distance <= triggerRadius then
+                    if manualGraceActive then
+                        guard.OutsideSince = nil
+                    elseif distance <= triggerRadius then
                         guard.OutsideSince = nil
                     else
-                        local now = os.clock()
                         if not guard.OutsideSince then guard.OutsideSince = now end
                         local outsideLongEnough = now - guard.OutsideSince >= outsideHoldSeconds
                         local retryReady = not guard.LastAttemptAt or now - guard.LastAttemptAt >= retryDelaySeconds
@@ -3718,8 +3956,9 @@ task.spawn(function()
             detection.Inside = insidePlayers
 
             if next(detection.PendingEntries) ~= nil
-                and not autoTweenJoinPending and not ManualTweenState.Active
-                and not ReturnState.Restoring and not Hop.Busy
+                and not autoTweenJoinPending and not ManualTweenState.Active and not ManualTweenState.Planning
+                and not ReturnState.Restoring and not LT.isTransferBusy() and not Hop.Busy
+                and not (Rejoin and (Rejoin.Running or Rejoin.Requested))
                 and (os.clock() - Hop.LastAt) >= (Hop.Cooldown or 10) then
                 local triggerPlayer, triggerDistance = nil, math.huge
                 for userId in pairs(detection.PendingEntries) do
@@ -3936,6 +4175,7 @@ end)
 gui.Destroying:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Script unloaded.", true) end
     if genv.RYU_NEARBY_STOP_MOVEMENT then genv.RYU_NEARBY_STOP_MOVEMENT = nil end
+    if not LT.TransferLock.InFlight then LT.clearTransferLock() end
     ReturnState.Cancelled = true
     if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
     if genv.RYU_NEARBY_GUI == gui then genv.RYU_NEARBY_GUI = nil end
