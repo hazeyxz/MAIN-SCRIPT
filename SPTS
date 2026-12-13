@@ -42,14 +42,14 @@ local LT = {
     equipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."},
     autoTweenNpcRequestSerial = 0,
 }
-local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, TargetType = nil, AutoTargetType = nil, Auto = false}
+local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, TargetType = nil, AutoTargetType = nil, Auto = false, NoclipOriginal = nil, NoclipUntil = nil, NoclipAddedConnection = nil}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
 local naturalFlightMode = true
 local selectedTrainingArea = nil
 local autoTweenJoinPending = false -- blocks Auto Hop until the saved one-shot destination starts or is skipped
 local autoTweenRequestSerial = 0
 local requestAutoTweenTrainingArea = nil
-local AREA_ARRIVAL_RADIUS = 18 -- shared by already-there detection and final arrival verification
+local AREA_ARRIVAL_RADIUS = 5 -- only skip travel / verify arrival when within 5 studs of the destination
 local refreshWeightRows = nil -- assigned after the WEIGHTS page is built
 
 -- Single-instance cleanup: stop any movement/held flight key from the previous run first.
@@ -846,7 +846,8 @@ end
 
 -- Build an AIRBORNE route around collidable map parts for Natural Flight.
 -- This is not walking pathfinding: all waypoints stay in 3D space and are steered
--- with the game's double-Space flight mode. It never disables collisions or noclips.
+-- with the game's double-Space flight mode. Collision is only bypassed in a short,
+-- separately guarded emergency pulse after repeated wall-stall recovery failures.
 local function buildNaturalFlightRoute(character, root, destination, rayParams)
     local origin = root.Position
     local firstHit = flightSweepRoute(origin, destination, root, rayParams)
@@ -1557,6 +1558,64 @@ local function removeWeightToolForCategory(category, character)
     return true, rule.Label .. " tool put away."
 end
 
+-- Temporary wall-clearance helper. Only the local character's BaseParts are changed;
+-- every original CanCollide value is recorded and restored on timeout, STOP, arrival,
+-- character loss, script replacement, or movement error. This is never enabled by default.
+LT.restoreTemporaryMovementNoclip = function(reason)
+    local originals = ManualTweenState.NoclipOriginal
+    if type(originals) ~= "table" then return false end
+
+    if ManualTweenState.NoclipAddedConnection then
+        pcall(function() ManualTweenState.NoclipAddedConnection:Disconnect() end)
+        ManualTweenState.NoclipAddedConnection = nil
+    end
+    ManualTweenState.NoclipOriginal = nil
+    ManualTweenState.NoclipUntil = nil
+
+    local restored = 0
+    for part, originalCanCollide in pairs(originals) do
+        if part and part.Parent and part:IsA("BasePart") then
+            pcall(function() part.CanCollide = originalCanCollide end)
+            restored += 1
+        end
+    end
+    if restored > 0 and reason then
+        pushLog("Temporary wall-clearance collision restored (" .. tostring(reason) .. ").")
+    end
+    return restored > 0
+end
+
+LT.enableTemporaryMovementNoclip = function(character, duration)
+    if ManualTweenState.NoclipOriginal then return false, 0 end
+    if not character or character ~= player.Character or not character.Parent then return false, 0 end
+
+    local originals = {}
+    local changedCount = 0
+    ManualTweenState.NoclipOriginal = originals
+    local function makePartNonCollidable(descendant)
+        if not descendant or not descendant:IsA("BasePart") or not descendant.Parent then return end
+        if originals[descendant] == nil then
+            local okRead, previous = pcall(function() return descendant.CanCollide end)
+            if not okRead then return end
+            originals[descendant] = previous
+        end
+        local wasCollidable = originals[descendant] == true
+        local okSet = pcall(function() descendant.CanCollide = false end)
+        if okSet and wasCollidable then changedCount += 1 end
+    end
+
+    for _, descendant in ipairs(character:GetDescendants()) do
+        makePartNonCollidable(descendant)
+    end
+    ManualTweenState.NoclipAddedConnection = character.DescendantAdded:Connect(makePartNonCollidable)
+    if next(originals) == nil then
+        LT.restoreTemporaryMovementNoclip("no character parts were available")
+        return false, 0
+    end
+    ManualTweenState.NoclipUntil = os.clock() + math.clamp(tonumber(duration) or 1.7, 0.5, 2.0)
+    return true, changedCount
+end
+
 -- Training Auto Tween: the persistent switch starts travel immediately, retargets when the
 -- selected area changes, and resumes the saved area after rejoin. It never starts a farm.
 -- Direct routes are preferred; blocked routes are planned around collidable map geometry.
@@ -1571,6 +1630,7 @@ stopSelectedAreaTween = function(message, quiet, requestedStatusLabel)
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
     ManualTweenState.TargetName, ManualTweenState.TargetPosition, ManualTweenState.TargetType, ManualTweenState.AutoTargetType, ManualTweenState.Auto = nil, nil, nil, nil, false
     if activeTween then pcall(function() activeTween:Cancel() end) end
+    LT.restoreTemporaryMovementNoclip("movement stopped or cancelled")
     releaseNaturalFlightControls(true)
     local label = activeMovementStatusLabel or requestedStatusLabel or tweenStatusLabel
     if label and label.Parent then
@@ -1753,40 +1813,75 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 return stateOk and state == Enum.HumanoidStateType.Flying
             end
 
-            -- If already airborne, treat that as the first Space press. If the game has
-            -- already created its flight controller, don't send another Space and toggle it off.
-            local stateOk, initialHumanoidState = pcall(function() return humanoid:GetState() end)
-            local initiallyAirborne = humanoid.FloorMaterial == Enum.Material.Air
-                or (stateOk and (initialHumanoidState == Enum.HumanoidStateType.Jumping
-                    or initialHumanoidState == Enum.HumanoidStateType.Freefall
-                    or initialHumanoidState == Enum.HumanoidStateType.Flying))
-            local alreadyFlying = isFlightControllerPresent()
+            -- Detect actual flight, controlled airborne movement, a downward fall, and
+            -- unstable humanoid states separately. This avoids toggling an existing flight
+            -- controller OFF and gives an uncontrolled fall a deliberate recovery attempt.
+            local function readFlightCondition()
+                local okState, currentState = pcall(function() return humanoid:GetState() end)
+                if isFlightControllerPresent() then return "Flying", currentState end
+                if okState and (currentState == Enum.HumanoidStateType.FallingDown
+                    or currentState == Enum.HumanoidStateType.Ragdoll) then
+                    return "Unstable", currentState
+                end
+                local floorIsAir = humanoid.FloorMaterial == Enum.Material.Air
+                local verticalSpeed = 0
+                pcall(function() verticalSpeed = root.AssemblyLinearVelocity.Y end)
+                if floorIsAir and ((okState and currentState == Enum.HumanoidStateType.Freefall) or verticalSpeed < -7) then
+                    return "Falling", currentState
+                end
+                if floorIsAir or (okState and currentState == Enum.HumanoidStateType.Jumping) then
+                    return "Airborne", currentState
+                end
+                return "Grounded", currentState
+            end
 
+            local initialMotion, initialHumanoidState = readFlightCondition()
+            if initialMotion == "Unstable" then
+                statusTarget.Text = "UNSTABLE CHARACTER STATE • attempting recovery..."
+                pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                local recoverUntil = os.clock() + 0.8
+                while characterStillValid() and os.clock() < recoverUntil do
+                    task.wait(0.08)
+                    initialMotion, initialHumanoidState = readFlightCondition()
+                    if initialMotion ~= "Unstable" then break end
+                end
+                if initialMotion == "Unstable" then
+                    error("Character is still in FallingDown/Ragdoll state; movement was stopped safely.")
+                end
+            end
+
+            local alreadyFlying = initialMotion == "Flying"
             if not alreadyFlying then
-                if not initiallyAirborne then
+                if initialMotion == "Falling" then
+                    statusTarget.Text = "FALLING DETECTED • re-engaging flight with a controlled double-Space..."
+                    if not tapNaturalFlightKey("Space") then error("Could not send the first flight recovery Space input.") end
+                    task.wait(0.11)
+                    if not tapNaturalFlightKey("Space") then error("Could not send the second flight recovery Space input.") end
+                    task.wait(0.35)
+                elseif initialMotion == "Airborne" then
+                    -- A jump is already in progress, so one more Space completes the double tap.
+                    statusTarget.Text = "AIRBORNE • completing flight activation..."
+                    if not tapNaturalFlightKey("Space") then error("Could not complete airborne flight activation.") end
+                    task.wait(0.3)
+                else
                     statusTarget.Text = "Takeoff 1/2 • jumping..."
                     if not tapNaturalFlightKey("Space") then error("Could not send the first Space input.") end
                     local airborneDeadline = os.clock() + 1.25
                     while characterStillValid() and os.clock() < airborneDeadline do
-                        local currentState = humanoid:GetState()
-                        if humanoid.FloorMaterial == Enum.Material.Air
-                            or currentState == Enum.HumanoidStateType.Freefall
-                            or currentState == Enum.HumanoidStateType.Jumping then
-                            initiallyAirborne = true
+                        local condition = readFlightCondition()
+                        if condition == "Airborne" or condition == "Falling" or condition == "Flying" then
+                            initialMotion = condition
                             break
                         end
                         task.wait(0.035)
                     end
-                    -- Do not abort merely because FloorMaterial/state replication is late.
-                    -- The second tap is still sent; the game's own flight controller decides.
-                    if not initiallyAirborne then task.wait(0.12) end
-                else
-                    task.wait(0.08)
+                    if not characterStillValid() then error("Character changed during takeoff.") end
+                    if readFlightCondition() ~= "Flying" then
+                        statusTarget.Text = "Takeoff 2/2 • activating flight..."
+                        if not tapNaturalFlightKey("Space") then error("Could not send the second Space input.") end
+                    end
+                    task.wait(0.3)
                 end
-                if not characterStillValid() then error("Character changed during takeoff.") end
-                statusTarget.Text = "Takeoff 2/2 • activating flight..."
-                if not tapNaturalFlightKey("Space") then error("Could not send the second Space input.") end
-                task.wait(0.25)
             else
                 statusTarget.Text = "Existing flight detected • continuing toward " .. area.Name .. "..."
             end
@@ -1829,10 +1924,96 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
             local lastSpeedSamplePosition = root.Position
             local lastSpeedEstimate = 0
             local stallRecoveryCount = 0
+            local lastFlightCheckAt = 0
+            local fallingSince = nil
+            local flightRecoveryCount = 0
+            local lastFlightRecoveryAt = 0
+            local groundedSince = nil
+            local noclipPulseCount = 0
+            local lastNoclipAt = 0
+            local noclipPulseDuration = 1.7
 
             while characterStillValid() do
                 if os.clock() - startedAt > hardTimeout then
                     error("Flight safety timeout reached before the destination. Press TWEEN again after checking the game's flight control.")
+                end
+
+                local now = os.clock()
+                if ManualTweenState.NoclipOriginal and ManualTweenState.NoclipUntil and now >= ManualTweenState.NoclipUntil then
+                    LT.restoreTemporaryMovementNoclip("emergency wall-clearance window ended")
+                    statusTarget.Text = "WALL CLEARANCE ENDED • normal collisions restored • continuing route..."
+                    statusTarget.TextColor3 = C.accent
+                end
+
+                -- Detect a lost flight state while travelling. A sustained downward fall
+                -- without a flight controller gets at most two controlled double-Space
+                -- recovery attempts; unstable Ragdoll/FallingDown states are recovered once.
+                if now - lastFlightCheckAt >= 0.45 then
+                    lastFlightCheckAt = now
+                    local motionCondition = readFlightCondition()
+                    if motionCondition == "Unstable" then
+                        LT.restoreTemporaryMovementNoclip("character entered an unstable humanoid state")
+                        statusTarget.Text = "UNSTABLE MOVEMENT STATE • trying GetUp recovery..."
+                        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                        task.wait(0.1)
+                    elseif motionCondition == "Falling" then
+                        groundedSince = nil
+                        fallingSince = fallingSince or now
+                        if now - fallingSince >= 1.25 and now - lastFlightRecoveryAt >= 2.5 then
+                            if flightRecoveryCount >= 2 then
+                                error("Character kept falling after two flight recovery attempts. Movement stopped safely.")
+                            end
+                            flightRecoveryCount += 1
+                            lastFlightRecoveryAt = now
+                            statusTarget.Text = "FALLING DETECTED • flight recovery " .. tostring(flightRecoveryCount) .. "/2..."
+                            statusTarget.TextColor3 = Color3.fromRGB(255, 190, 110)
+                            forceReleaseNaturalFlightKey("W")
+                            if not tapNaturalFlightKey("Space") then error("Could not send flight recovery Space input.") end
+                            task.wait(0.11)
+                            if not tapNaturalFlightKey("Space") then error("Could not complete flight recovery double-Space.") end
+                            task.wait(0.25)
+                            if not characterStillValid() then error("Character changed during falling recovery.") end
+                            local recoveredCondition = readFlightCondition()
+                            if recoveredCondition == "Flying" or recoveredCondition == "Airborne" then
+                                fallingSince = nil
+                                lastProgressAt = os.clock()
+                                if not sendNaturalFlightKey("W", true) then error("Could not resume forward flight after falling recovery.") end
+                                pushLog("Falling detected; flight control was re-engaged.")
+                            else
+                                fallingSince = os.clock() - 0.5
+                            end
+                        end
+                    elseif motionCondition == "Grounded" and (destination - root.Position).Magnitude > AREA_ARRIVAL_RADIUS then
+                        fallingSince = nil
+                        groundedSince = groundedSince or now
+                        if now - groundedSince >= 1.0 and now - lastFlightRecoveryAt >= 2.5 then
+                            if flightRecoveryCount >= 2 then
+                                error("Character landed unexpectedly and flight could not be restored after two attempts.")
+                            end
+                            flightRecoveryCount += 1
+                            lastFlightRecoveryAt = now
+                            statusTarget.Text = "LANDED MID-ROUTE • reactivating flight " .. tostring(flightRecoveryCount) .. "/2..."
+                            statusTarget.TextColor3 = Color3.fromRGB(255, 190, 110)
+                            forceReleaseNaturalFlightKey("W")
+                            if not tapNaturalFlightKey("Space") then error("Could not send landed-flight recovery Space input.") end
+                            task.wait(0.11)
+                            if not tapNaturalFlightKey("Space") then error("Could not complete landed-flight recovery double-Space.") end
+                            task.wait(0.3)
+                            if not characterStillValid() then error("Character changed during landed-flight recovery.") end
+                            local recoveredCondition = readFlightCondition()
+                            if recoveredCondition == "Flying" or recoveredCondition == "Airborne" then
+                                groundedSince = nil
+                                lastProgressAt = os.clock()
+                                if not sendNaturalFlightKey("W", true) then error("Could not resume flight after landing recovery.") end
+                                pushLog("Unexpected landing detected; flight controls were re-engaged.")
+                            else
+                                groundedSince = os.clock() - 0.5
+                            end
+                        end
+                    else
+                        fallingSince = nil
+                        groundedSince = nil
+                    end
                 end
 
                 local pointDistance = (flightTargetPosition - root.Position).Magnitude
@@ -1881,6 +2062,35 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                         statusTarget.Text = "STUCK RECOVERY " .. tostring(stallRecoveryCount) .. " • no detour yet; retrying direct steering..."
                         statusTarget.TextColor3 = Color3.fromRGB(255, 190, 110)
                     end
+
+                    -- Emergency temporary noclip is deliberately last-resort: after at
+                    -- least two stalled route recoveries, only if a collidable BasePart
+                    -- still blocks the direct line. The character's original collision
+                    -- values are restored automatically after a short 1.7s pulse.
+                    local noclipMotionCondition = readFlightCondition()
+                    if stallRecoveryCount >= 2 and noclipPulseCount < 3
+                        and (os.clock() - lastNoclipAt) >= 8
+                        and not ManualTweenState.NoclipOriginal
+                        and (noclipMotionCondition == "Flying" or noclipMotionCondition == "Airborne") then
+                        local wallHit = flightSweepRoute(root.Position, destination, root, rayParams)
+                        local blocker = wallHit and wallHit.Instance
+                        if blocker and blocker:IsA("BasePart") and blocker.CanCollide then
+                            local noclipOk, affectedParts = LT.enableTemporaryMovementNoclip(character, noclipPulseDuration)
+                            if noclipOk then
+                                noclipPulseCount += 1
+                                lastNoclipAt = os.clock()
+                                route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
+                                waypointIndex = 1
+                                flightTargetPosition = destination
+                                bestDistance = (destination - root.Position).Magnitude
+                                bestGoalDistance = bestDistance
+                                lastProgressAt = os.clock()
+                                statusTarget.Text = "TEMPORARY WALL NOCLIP " .. tostring(noclipPulseCount) .. "/3 • " .. tostring(affectedParts) .. " character parts • 1.7s"
+                                statusTarget.TextColor3 = Color3.fromRGB(255, 190, 110)
+                                pushLog("Emergency wall clearance enabled briefly for " .. area.Name .. "; original collisions will be restored automatically.")
+                            end
+                        end
+                    end
                 end
                 if os.clock() - lastProgressAt >= 36 and stallRecoveryCount >= 4 then
                     error("Flight stalled: four route recoveries produced no measurable progress for 36 seconds. Movement was stopped safely; check flight mode or obstruction.")
@@ -1921,6 +2131,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
 
         if ManualTweenState.Serial == serial then
             if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
+            LT.restoreTemporaryMovementNoclip(okRun and "movement finished" or "movement error")
             releaseNaturalFlightControls(true)
             ManualTweenState.Active = false
             ManualTweenState.Planning = false
@@ -2399,7 +2610,7 @@ naturalFlightToggleButton.TextColor3 = C.text
 naturalFlightToggleButton.Activated:Connect(function()
     naturalFlightMode = true
     scheduleSaveConfig()
-    tweenStatusLabel.Text = "Natural Flight is ON. One TWEEN click starts the selected flight route; STOP cancels."
+    tweenStatusLabel.Text = "Natural Flight is ON. TWEEN detects falling/flying, replans walls, and uses brief emergency noclip only after repeated stalls; STOP restores collisions and cancels."
     tweenStatusLabel.TextColor3 = C.accent
     if npcModeLabel and npcModeLabel.Parent then
         npcModeLabel.Text = "Shared movement mode: NATURAL FLIGHT ONLY (walking disabled)."
@@ -2473,10 +2684,11 @@ setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO 
     end
 end)
 
+do
 -- NPC destinations copied from Pasted text(4).txt CONFIG.NPC_FARM_SPOTS.
 -- The original source adds CONFIG.SPOT_OFFSET, whose exact default is Vector3.new(0, 0, 0).
 -- Therefore these are the exact configured player-root destinations used by TRAVEL.moveTo.
-local NPC_SPOT_OFFSET = Vector3.new(0, 0, 0)
+LT.NPC_SPOT_OFFSET = Vector3.new(0, 0, 0)
 local NPC_SPOTS = {
     {Name = "Bully", Position = Vector3.new(473, 250, 710)},
     {Name = "Gangster", Position = Vector3.new(-293, 270, -220)},
@@ -2487,11 +2699,11 @@ local NPC_SPOTS = {
     {Name = "Rogue", Position = Vector3.new(1098, 247, -2386)},
     {Name = "Slayer", Position = Vector3.new(967, 248, -2571)},
 }
-local selectedNpcSpot = NPC_SPOTS[1]
+LT.selectedNpcSpot = NPC_SPOTS[1]
 for _, savedSpot in ipairs(NPC_SPOTS) do
-    if savedSpot.Name == CONFIG.SELECTED_NPC_SPOT then selectedNpcSpot = savedSpot break end
+    if savedSpot.Name == CONFIG.SELECTED_NPC_SPOT then LT.selectedNpcSpot = savedSpot break end
 end
-CONFIG.SELECTED_NPC_SPOT = selectedNpcSpot.Name
+CONFIG.SELECTED_NPC_SPOT = LT.selectedNpcSpot.Name
 
 local npcInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 62), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, npcsContent)
 round(npcInfoCard, 14)
@@ -2509,7 +2721,7 @@ make("UIPadding", {PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9)},
 local function formatNpcPosition(position)
     return string.format("%d, %d, %d", math.floor(position.X + 0.5), math.floor(position.Y + 0.5), math.floor(position.Z + 0.5))
 end
-local selectedNpcLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 65), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Selected: " .. selectedNpcSpot.Name .. "  •  " .. formatNpcPosition(selectedNpcSpot.Position + NPC_SPOT_OFFSET), TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcSelectCard)
+local selectedNpcLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 65), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Selected: " .. LT.selectedNpcSpot.Name .. "  •  " .. formatNpcPosition(LT.selectedNpcSpot.Position + LT.NPC_SPOT_OFFSET), TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcSelectCard)
 local npcList = make("ScrollingFrame", {Position = UDim2.fromOffset(13, 87), Size = UDim2.new(1, -26, 0, 185), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, npcSelectCard)
 round(npcList, 8)
 make("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, npcList)
@@ -2524,16 +2736,16 @@ local function refreshNpcRows()
         local show = query == "" or string.find(searchText, query, 1, true) ~= nil
         record.Button.Visible = show
         if show then visibleCount += 1 end
-        record.Button.BackgroundColor3 = (selectedNpcSpot == record.Spot) and C.btnActive or C.btnIdle
+        record.Button.BackgroundColor3 = (LT.selectedNpcSpot == record.Spot) and C.btnActive or C.btnIdle
     end
     noNpcResults.Visible = visibleCount == 0
 end
 for index, spot in ipairs(NPC_SPOTS) do
-    local positionText = formatNpcPosition(spot.Position + NPC_SPOT_OFFSET)
+    local positionText = formatNpcPosition(spot.Position + LT.NPC_SPOT_OFFSET)
     local rowButton = make("TextButton", {Name = "NPCSpot_" .. tostring(index), LayoutOrder = index, Size = UDim2.new(1, -4, 0, 29), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. spot.Name .. "    •    " .. positionText, TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, npcList)
     round(rowButton, 7)
     rowButton.Activated:Connect(function()
-        selectedNpcSpot = spot
+        LT.selectedNpcSpot = spot
         CONFIG.SELECTED_NPC_SPOT = spot.Name
         selectedNpcLabel.Text = "Selected: " .. spot.Name .. "  •  " .. positionText
         refreshNpcRows()
@@ -2561,8 +2773,8 @@ npcModeLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 68), Size = UD
 npcTweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 85), Size = UDim2.new(1, -26, 0, 30), BackgroundTransparency = 1, Text = "Ready. Select an NPC location, then press TWEEN.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, npcControlsCard)
 npcTweenButton.Activated:Connect(function()
     if startSelectedAreaTween then
-        local destination = selectedNpcSpot.Position + NPC_SPOT_OFFSET
-        startSelectedAreaTween({Name = selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel, false, "NPC")
+        local destination = LT.selectedNpcSpot.Position + LT.NPC_SPOT_OFFSET
+        startSelectedAreaTween({Name = LT.selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel, false, "NPC")
     end
 end)
 npcStopButton.Activated:Connect(function()
@@ -2576,10 +2788,10 @@ LT.requestAutoTweenNpc = function(spot, reason)
     task.spawn(function()
         task.wait(0.08)
         if not isCurrent() or not gui.Parent or requestId ~= LT.autoTweenNpcRequestSerial
-            or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or selectedNpcSpot ~= spot then return end
+            or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or LT.selectedNpcSpot ~= spot then return end
         if ManualTweenState.Active or ManualTweenState.Planning then
             if ManualTweenState.TargetType == "NPC" and ManualTweenState.TargetName == spot.Name
-                and ManualTweenState.TargetPosition and (ManualTweenState.TargetPosition - (spot.Position + NPC_SPOT_OFFSET)).Magnitude <= 0.1 then
+                and ManualTweenState.TargetPosition and (ManualTweenState.TargetPosition - (spot.Position + LT.NPC_SPOT_OFFSET)).Magnitude <= 0.1 then
                 ManualTweenState.Auto = true
                 ManualTweenState.AutoTargetType = "NPC"
                 npcTweenStatusLabel.Text = "Auto TWEEN is already travelling to " .. spot.Name .. "."
@@ -2589,9 +2801,9 @@ LT.requestAutoTweenNpc = function(spot, reason)
             task.wait(0.12)
         end
         if requestId ~= LT.autoTweenNpcRequestSerial or not isCurrent() or not gui.Parent
-            or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or selectedNpcSpot ~= spot then return end
+            or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or LT.selectedNpcSpot ~= spot then return end
         autoTweenJoinPending = false
-        local destination = spot.Position + NPC_SPOT_OFFSET
+        local destination = spot.Position + LT.NPC_SPOT_OFFSET
         local started = startSelectedAreaTween({Name = spot.Name, Position = destination}, npcTweenStatusLabel, true, "NPC")
         if started then
             pushLog("Auto TWEEN " .. (reason or "enabled") .. ": NPC " .. spot.Name .. ".")
@@ -2611,9 +2823,9 @@ setAutoTweenNpcOnJoin = makeToggleRow(npcControlsCard, 122, "↻", "AUTO TWEEN S
         end
         if setAutoTweenTrainingOnJoin then setAutoTweenTrainingOnJoin(false, true) end
         autoTweenJoinPending = false
-        pushLog("NPC Auto TWEEN ON: moving to " .. selectedNpcSpot.Name .. " now.")
+        pushLog("NPC Auto TWEEN ON: moving to " .. LT.selectedNpcSpot.Name .. " now.")
         saveConfig()
-        if LT.requestAutoTweenNpc then LT.requestAutoTweenNpc(selectedNpcSpot, "enabled") end
+        if LT.requestAutoTweenNpc then LT.requestAutoTweenNpc(LT.selectedNpcSpot, "enabled") end
     else
         LT.autoTweenNpcRequestSerial += 1
         if ManualTweenState.Auto and ManualTweenState.AutoTargetType == "NPC" then
@@ -2624,6 +2836,9 @@ setAutoTweenNpcOnJoin = makeToggleRow(npcControlsCard, 122, "↻", "AUTO TWEEN S
     end
 end)
 
+end -- NPC page scope
+
+do
 -- WEIGHTS page: separate per-training toggles; remote names, tool names and level limits
 -- are copied from the user's 12K-line RYU Hub source. No background farming loop is added.
 local weightInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, weightsContent)
@@ -2816,6 +3031,9 @@ if player.Character then queuePreview(player.Character) end
 
 -- Public-server selection and nearby-triggered hop. HTTP failures safely fall back to Roblox matchmaking.
 Hop = {Busy = false, LastAt = 0, Serial = 0, Recent = {}}
+end -- WEIGHTS page scope
+
+do -- server hop, rejoin, invisibility and saved-position worker scope
 local function jsonServerList(body)
     if type(body) ~= "string" or body == "" then return nil end
     local ok, decoded = pcall(function() return HttpService:JSONDecode(body) end)
@@ -3256,16 +3474,18 @@ local function startSavedAutoTweenOnJoin()
             autoTweenJoinPending = false -- the active movement guard takes over from here
             pushLog("Auto Tween on Join starting: " .. selectedTrainingArea.Name .. ".")
             started = startSelectedAreaTween(selectedTrainingArea, tweenStatusLabel, true, "TRAINING") == true
-        elseif mode == "NPC" and CONFIG.AUTO_TWEEN_NPC_ON_JOIN and selectedNpcSpot then
-            local destination = selectedNpcSpot.Position + NPC_SPOT_OFFSET
+        elseif mode == "NPC" and CONFIG.AUTO_TWEEN_NPC_ON_JOIN and LT.selectedNpcSpot then
+            local destination = LT.selectedNpcSpot.Position + LT.NPC_SPOT_OFFSET
             autoTweenJoinPending = false -- the active movement guard takes over from here
-            pushLog("Auto Tween on Join starting: NPC " .. selectedNpcSpot.Name .. ".")
-            started = startSelectedAreaTween({Name = selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel, true, "NPC") == true
+            pushLog("Auto Tween on Join starting: NPC " .. LT.selectedNpcSpot.Name .. ".")
+            started = startSelectedAreaTween({Name = LT.selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel, true, "NPC") == true
         end
         if not started then autoTweenJoinPending = false end
     end)
 end
 startSavedAutoTweenOnJoin()
+LT.doHop = doHop
+end -- server hop, rejoin, invisibility and saved-position worker scope
 
 -- Small status updates and nearby-triggered Auto Hop.
 task.spawn(function()
@@ -3276,7 +3496,7 @@ task.spawn(function()
             nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
             LT.dashboardState.Nearby = string.format("%s at %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
             if CONFIG.AUTO_HOP_ENABLED and not autoTweenJoinPending and not ManualTweenState.Active and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
-                doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
+                LT.doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
             end
         else
             nearbyStatus.Text = "Nearby: no non-friend player inside the radius"
@@ -3308,6 +3528,7 @@ if setAutoTweenNpcOnJoin then setAutoTweenNpcOnJoin(CONFIG.AUTO_TWEEN_NPC_ON_JOI
 if setAutoTweenTrainingOnJoin then setAutoTweenTrainingOnJoin(CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, true) end
 switchPage(CONFIG.LAST_PAGE)
 
+do -- window drag, reopen button and shutdown UI scope
 -- Window drag, persistent reopen button, and keyboard show/hide shortcut.
 -- The reopen control lives in its own ScreenGui above the main UI, so it remains
 -- clickable even while the main window is invisible or animating closed.
@@ -3492,3 +3713,4 @@ task.spawn(function()
 end)
 pushLog("Ready • Home dashboard, equipment verification, training/NPC Auto TWEEN and live movement recovery are available.")
 print("[Lucifer's Thrall] Loaded. RightControl hides/shows the UI; use the persistent crest button if minimized.")
+end -- window drag, reopen button and shutdown UI scope
