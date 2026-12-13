@@ -9,8 +9,8 @@
 --// =====================================================================
 --// =====================================================================
 --// RYU Hub - Nearby Player / Auto Hop / Auto Rejoin / Return Position / Auto Invisibility
---// Standalone minimal build using the ORIGINAL RYU Hub red/black UI style.
---// Lightweight Nearby/Rejoin build with manual Training Areas/NPC flight, verified hotbar equip, and optional per-training weight support. No farming, quests, shops, or BT recovery.
+--// Standalone lightweight build using the ORIGINAL RYU Hub red/black UI style.
+--// No ESP. Includes manual Training Areas/NPC flight, verified category-based hotbar equipment, and optional per-training weight support. No farming, quests, shops, or BT recovery.
 --// The radius visualization uses cyan Beam rings on a separate local carrier that follows the character.
 --// =====================================================================
 
@@ -23,7 +23,7 @@ local TeleportService = game:GetService("TeleportService")
 local HttpService = game:GetService("HttpService")
 local GuiService = game:GetService("GuiService")
 local player = Players.LocalPlayer
-local statusLog, Invis, startInvisibleWorker, setESPEnabled
+local statusLog, Invis, startInvisibleWorker
 local startSelectedAreaTween, stopSelectedAreaTween
 local tweenStatusLabel, npcTweenStatusLabel, npcModeLabel, activeMovementStatusLabel
 local Hop, Rejoin
@@ -165,13 +165,13 @@ end
 
 -- Only settings needed by the remaining features.
 local CONFIG = {
+    CONFIG_VERSION = 2,
     AUTO_HOP_ENABLED = false,
     AUTO_HOP_RADIUS = 120,
     AUTO_HOP_IGNORE_FRIENDS = true,
     AUTO_REJOIN = false,
     AUTO_RETURN_POSITION = false, -- return after a server transfer only when the path and destination are clear
     AUTO_INVISIBLE = true,
-    ESP_ENABLED = false,
     AUTO_EQUIP_TRAINING_TOOLS = true,
     WEIGHT_SUPPORT_FS = false,
     WEIGHT_SUPPORT_BT = false,
@@ -181,6 +181,13 @@ local CONFIG = {
     FIST_WEIGHT_NUMBER = 1,
     BT_WEIGHT_NUMBER = 1,
     LEG_WEIGHT_NUMBER = 1,
+    LAST_PAGE = "nearby",
+    SELECTED_TRAINING_AREA = "100 BT",
+    TRAINING_AREA_FILTER = "ALL",
+    TRAINING_AREA_SEARCH = "",
+    SELECTED_NPC_SPOT = "Bully",
+    NPC_SEARCH = "",
+    WINDOW_POSITION = nil,
 }
 local CONFIG_FILE = "RYU_Nearby_Config_" .. tostring(player.UserId) .. ".json"
 local function fileExists(path)
@@ -205,7 +212,12 @@ local function loadConfig()
     if type(data.AUTO_REJOIN) == "boolean" then CONFIG.AUTO_REJOIN = data.AUTO_REJOIN end
     if type(data.AUTO_RETURN_POSITION) == "boolean" then CONFIG.AUTO_RETURN_POSITION = data.AUTO_RETURN_POSITION end
     if type(data.AUTO_INVISIBLE) == "boolean" then CONFIG.AUTO_INVISIBLE = data.AUTO_INVISIBLE end
-    if type(data.AUTO_EQUIP_TRAINING_TOOLS) == "boolean" then CONFIG.AUTO_EQUIP_TRAINING_TOOLS = data.AUTO_EQUIP_TRAINING_TOOLS end
+    -- Version 2 is the first build that makes the new area-based auto-equip flow
+    -- the default. Ignore an older OFF value once; later v2 changes are persisted.
+    if tonumber(data.CONFIG_VERSION) and tonumber(data.CONFIG_VERSION) >= 2
+        and type(data.AUTO_EQUIP_TRAINING_TOOLS) == "boolean" then
+        CONFIG.AUTO_EQUIP_TRAINING_TOOLS = data.AUTO_EQUIP_TRAINING_TOOLS
+    end
     for _, key in ipairs({"WEIGHT_SUPPORT_FS", "WEIGHT_SUPPORT_BT", "WEIGHT_SUPPORT_PSY", "WEIGHT_SUPPORT_MS", "WEIGHT_SUPPORT_JF"}) do
         if type(data[key]) == "boolean" then CONFIG[key] = data[key] end
     end
@@ -215,7 +227,20 @@ local function loadConfig()
     if fistLevel then CONFIG.FIST_WEIGHT_NUMBER = math.clamp(math.floor(fistLevel), 1, 7) end
     if btLevel then CONFIG.BT_WEIGHT_NUMBER = math.clamp(math.floor(btLevel), 1, 4) end
     if legLevel then CONFIG.LEG_WEIGHT_NUMBER = math.clamp(math.floor(legLevel), 1, 9) end
-    -- Player ESP deliberately does not restore from disk; it must be enabled manually each run.
+    for _, key in ipairs({"LAST_PAGE", "SELECTED_TRAINING_AREA", "TRAINING_AREA_FILTER", "TRAINING_AREA_SEARCH", "SELECTED_NPC_SPOT", "NPC_SEARCH"}) do
+        if type(data[key]) == "string" then CONFIG[key] = data[key] end
+    end
+    if type(data.WINDOW_POSITION) == "table" then
+        local saved = data.WINDOW_POSITION
+        local xs, xo = tonumber(saved.XScale), tonumber(saved.XOffset)
+        local ys, yo = tonumber(saved.YScale), tonumber(saved.YOffset)
+        if xs and xo and ys and yo then
+            CONFIG.WINDOW_POSITION = {
+                XScale = math.clamp(xs, 0, 1), XOffset = math.clamp(xo, -3000, 3000),
+                YScale = math.clamp(ys, 0, 1), YOffset = math.clamp(yo, -3000, 3000),
+            }
+        end
+    end
     local radius = tonumber(data.AUTO_HOP_RADIUS)
     if radius then CONFIG.AUTO_HOP_RADIUS = math.clamp(math.floor(radius + 0.5), 25, 5000) end
 end
@@ -231,8 +256,15 @@ local function saveConfig()
     end
     return true
 end
+local saveScheduleSerial = 0
+local function scheduleSaveConfig()
+    saveScheduleSerial += 1
+    local requestedSerial = saveScheduleSerial
+    task.delay(0.45, function()
+        if requestedSerial == saveScheduleSerial and isCurrent() then saveConfig() end
+    end)
+end
 loadConfig()
-CONFIG.ESP_ENABLED = false -- require manual opt-in on every execution
 
 -- Build the familiar RYU Hub main window and single-page sidebar.
 local playerGui = player:WaitForChild("PlayerGui")
@@ -375,6 +407,10 @@ local win = make("Frame", {
     Name = "MainWindow", AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5),
     Size = UDim2.fromOffset(660, 470), BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true, ClipsDescendants = true,
 }, gui)
+if type(CONFIG.WINDOW_POSITION) == "table" then
+    local p = CONFIG.WINDOW_POSITION
+    win.Position = UDim2.new(p.XScale or 0.5, p.XOffset or 0, p.YScale or 0.5, p.YOffset or 0)
+end
 round(win, 22)
 border(win, C.accentSoft, 2, 0.05)
 
@@ -436,12 +472,15 @@ make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.Layou
 make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, npcsContent)
 
 local weightsPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "WEIGHTS", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
-local weightsPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Choose independent weight support for each training category", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+local weightsPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Choose independent weight support for each training category; toggles and levels auto-save", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
 local weightsContent = make("ScrollingFrame", {Name = "WeightsPageContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, rightPane)
 make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, weightsContent)
 make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, weightsContent)
 
 local function switchPage(pageName)
+    local allowed = {nearby = true, trainingAreas = true, npcs = true, weights = true}
+    if not allowed[pageName] then pageName = "nearby" end
+    CONFIG.LAST_PAGE = pageName
     local showNearby = pageName == "nearby"
     local showTrainingAreas = pageName == "trainingAreas"
     local showNPCs = pageName == "npcs"
@@ -472,6 +511,7 @@ local function switchPage(pageName)
     weightsNavButton.BackgroundColor3 = showWeights and C.navActive or C.navIdle
     weightsNavButton.TextColor3 = showWeights and C.text or C.sub
     weightsNavMark.Visible = showWeights
+    scheduleSaveConfig()
 end
 track(navButton.Activated:Connect(function() switchPage("nearby") end))
 track(trainingAreasNavButton.Activated:Connect(function() switchPage("trainingAreas") end))
@@ -681,6 +721,7 @@ local function buildNaturalFlightRoute(character, root, destination, rayParams)
         end
         local node = table.remove(frontier, bestIndex)
         expanded += 1
+        if expanded % 3 == 0 then task.wait() end
 
         local hit = flightSweepRoute(node.Position, destination, root, rayParams)
         if not hit then
@@ -727,8 +768,15 @@ end
 -- then steers with a held W input while the camera aims toward the selected destination.
 -- It does not set the character CFrame, create body movers, or enable noclip.
 local function getExecutorFlightBackend()
-    local keyDown = (type(genv.keypress) == "function" and genv.keypress) or (type(_G.keypress) == "function" and _G.keypress)
-    local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease) or (type(_G.keyrelease) == "function" and _G.keyrelease)
+    local globalDown, globalUp
+    pcall(function() globalDown = keypress end)
+    pcall(function() globalUp = keyrelease end)
+    local keyDown = (type(genv.keypress) == "function" and genv.keypress)
+        or (type(_G.keypress) == "function" and _G.keypress)
+        or (type(globalDown) == "function" and globalDown)
+    local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease)
+        or (type(_G.keyrelease) == "function" and _G.keyrelease)
+        or (type(globalUp) == "function" and globalUp)
     if type(keyDown) == "function" and type(keyUp) == "function" then
         return {Kind = "ExecutorKeyInput", KeyDown = keyDown, KeyUp = keyUp}
     end
@@ -931,8 +979,15 @@ local function tapHotbarSlot(slot)
         if not upOk and type(keyUp) == "function" then pcall(keyUp, virtualCodes[slot]) end
     end
 
-    local keyDown = (type(genv.keypress) == "function" and genv.keypress) or (type(_G.keypress) == "function" and _G.keypress)
-    local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease) or (type(_G.keyrelease) == "function" and _G.keyrelease)
+    local globalDown, globalUp
+    pcall(function() globalDown = keypress end)
+    pcall(function() globalUp = keyrelease end)
+    local keyDown = (type(genv.keypress) == "function" and genv.keypress)
+        or (type(_G.keypress) == "function" and _G.keypress)
+        or (type(globalDown) == "function" and globalDown)
+    local keyUp = (type(genv.keyrelease) == "function" and genv.keyrelease)
+        or (type(_G.keyrelease) == "function" and _G.keyrelease)
+        or (type(globalUp) == "function" and globalUp)
     if type(keyDown) == "function" and type(keyUp) == "function" then
         local downOk = pcall(keyDown, virtualCodes[slot])
         task.wait(0.075)
@@ -991,6 +1046,11 @@ local function equipBaseTrainingTool(category, character, movementSerial, equipm
     if not equipped and mapping.ExpectedTool then
         local fallback = findToolInCharacterOrBackpack(character, mapping.ExpectedTool)
         if fallback then
+            pcall(function() humanoid:UnequipTools() end)
+            task.wait(0.12)
+            if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                return false, "Fallback equip cancelled because the character or movement changed."
+            end
             local okEquip = pcall(function() humanoid:EquipTool(fallback) end)
             if okEquip then
                 local verifyDeadline = os.clock() + 0.8
@@ -1093,9 +1153,14 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
         return false, "Equipment check cancelled because the character or movement changed."
     end
-    local okTool, toolMessage = equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
-    if not okTool then return false, toolMessage end
+    -- Apply optional weight support first because FS/BT weight requests may temporarily
+    -- equip their weight-specific Tools. Then put the normal training Tool back in hand
+    -- so the selected stat's verified training Tool is the final equipped Tool.
     local okWeight, weightMessage = applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
+    local okTool, toolMessage = equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
+    if not okTool then
+        return false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage)
+    end
     if not okWeight then return false, toolMessage .. " Weight: " .. weightMessage end
     return true, toolMessage .. " " .. weightMessage
 end
@@ -1146,10 +1211,13 @@ genv.RYU_NEARBY_STOP_MOVEMENT = function()
 end
 
 startSelectedAreaTween = function(area, requestedStatusLabel)
-    equipmentApplySerial += 1
     local statusTarget = requestedStatusLabel or tweenStatusLabel
     if not statusTarget or not statusTarget.Parent then return false end
-    if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then return false end
+    if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then
+        statusTarget.Text = "Cannot start: invalid selected destination."
+        statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
     if ReturnState.Restoring or ReturnState.Tween then
         statusTarget.Text = "Cannot start: previous-position return is active."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -1159,6 +1227,11 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
         statusTarget.Text = "Cannot start during a server transfer or rejoin."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
         return false
+    end
+    if ManualTweenState.Active or ManualTweenState.Planning then
+        statusTarget.Text = "Movement is already active. Press STOP before starting another destination."
+        statusTarget.TextColor3 = C.accent
+        return true
     end
 
     local character = player.Character
@@ -1170,8 +1243,6 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
         return false
     end
 
-    if ManualTweenState.Active then stopSelectedAreaTween("Previous movement replaced.", true) end
-    activeMovementStatusLabel = statusTarget
     local origin = root.Position
     local destination = area.Position
     local distance = (destination - origin).Magnitude
@@ -1196,260 +1267,251 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
         return false
     end
 
-    local rayParams = RaycastParams.new()
-    rayParams.FilterType = Enum.RaycastFilterType.Exclude
-    rayParams.FilterDescendantsInstances = {character}
-    rayParams.IgnoreWater = true
-    pcall(function() rayParams.RespectCanCollide = true end)
-
-    -- Mark planning as active so STOP (or a second click) can invalidate an in-progress
-    -- 3D flight-route planning before movement starts.
+    -- A single click claims the movement immediately. Route planning and takeoff now
+    -- run in a worker, so the UI never appears dead while 3D obstacle checks are running.
     ManualTweenState.Serial += 1
     local serial = ManualTweenState.Serial
     ManualTweenState.Active = true
     ManualTweenState.Planning = true
     ManualTweenState.Mode = "Planning"
+    ManualTweenState.Tween = nil
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = character, humanoid, root
-
-    statusTarget.Text = "Planning an airborne route to the selected destination..."
+    activeMovementStatusLabel = statusTarget
+    statusTarget.Text = "TWEEN STARTED • preparing flight to " .. area.Name .. "..."
     statusTarget.TextColor3 = C.accent
-
-    -- Flight-only movement: do not run walk-pathfinding or reject a destination
-    -- because a wall/part blocks the straight line. Plan 3D airborne detours instead.
-    local route, routeMode, blockingName = buildNaturalFlightRoute(character, root, destination, rayParams)
-
-    if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
-        return false
-    end
-    ManualTweenState.Planning = false
-
-    if naturalFlightMode then
-        local backend = getNaturalFlightBackend()
-        if not backend then
-            ManualTweenState.Active = false
-            ManualTweenState.Planning = false
-            ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
-            ManualTweenState.Mode = nil
-            activeMovementStatusLabel = nil
-            statusTarget.Text = "Natural Flight unavailable: this executor has no keyboard-input support. Enable key input support to fly."
-            statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-            return false
-        end
-        ManualTweenState.Mode = "NaturalFlight"
-        NaturalFlightState.Active = true
-        NaturalFlightState.Backend = backend
-        if routeMode == "FlightDetour" then
-            statusTarget.Text = "Flight route planned around " .. tostring(blockingName) .. ". Taking off..."
-        elseif routeMode == "FlightBestEffort" then
-            statusTarget.Text = "Obstacle route is complex; taking off and attempting direct flight to " .. area.Name .. "."
-        else
-            statusTarget.Text = "Natural Flight: double-Space takeoff starting..."
-        end
-        statusTarget.TextColor3 = C.accent
-        pushLog("Natural Flight started: " .. area.Name .. " (3D route mode: " .. tostring(routeMode) .. ").")
-
-        task.spawn(function()
-            local okRun, runError = xpcall(function()
-                if humanoid.FloorMaterial == Enum.Material.Air then
-                    error("Start Natural Flight while standing on the ground; it performs both Space taps itself.")
-                end
-                if not tapNaturalFlightKey("Space") then error("Could not send the first Space input.") end
-                local airborneDeadline = os.clock() + 1.8
-                local airborne = false
-                while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial and os.clock() < airborneDeadline do
-                    local state = humanoid:GetState()
-                    if humanoid.FloorMaterial == Enum.Material.Air
-                        or state == Enum.HumanoidStateType.Freefall
-                        or (state == Enum.HumanoidStateType.Jumping and root.AssemblyLinearVelocity.Y > 1) then
-                        airborne = true
-                        break
-                    end
-                    task.wait(0.04)
-                end
-                if not airborne then error("Takeoff was not detected. Check that double-Space flight works manually in this game.") end
-                if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then return end
-                if not tapNaturalFlightKey("Space") then error("Could not send the second Space input.") end
-                task.wait(0.4)
-                if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then return end
-
-                local camera = workspace.CurrentCamera
-                if not camera then error("Camera is unavailable.") end
-                NaturalFlightState.Camera = camera
-                NaturalFlightState.CameraRotation = camera.CFrame - camera.CFrame.Position
-                local waypointIndex = 1
-                local flightTargetPosition = route[waypointIndex].Position
-
-                NaturalFlightState.AimConnection = RunService.RenderStepped:Connect(function()
-                    if not NaturalFlightState.Active or not isCurrent() or ManualTweenState.Serial ~= serial then return end
-                    local currentCamera = workspace.CurrentCamera
-                    local currentRoot = getRoot(player.Character)
-                    if not currentCamera or not currentRoot then return end
-                    local aim = flightTargetPosition - currentRoot.Position
-                    if aim.Magnitude > 1 then
-                        local direction = aim.Unit
-                        local up = math.abs(direction:Dot(Vector3.yAxis)) > 0.985 and Vector3.zAxis or Vector3.yAxis
-                        currentCamera.CFrame = CFrame.lookAt(currentCamera.CFrame.Position, currentCamera.CFrame.Position + direction, up)
-                    end
-                end)
-
-                if not sendNaturalFlightKey("W", true) then error("Could not hold W for forward flight.") end
-                statusTarget.Text = "Natural Flight active • steering through " .. tostring(#route) .. " route point(s) to " .. area.Name .. "."
-                statusTarget.TextColor3 = C.accent
-
-                local startedAt = os.clock()
-                local timeout = math.clamp(distance / 25 + #route * 3 + 25, 30, 600)
-                local bestDistance = (flightTargetPosition - root.Position).Magnitude
-                local lastProgressAt = os.clock()
-                local lastReplanAt = os.clock()
-                while isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial do
-                    if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
-                        error("Character died or respawned during Natural Flight.")
-                    end
-                    if os.clock() - startedAt > timeout then error("Natural Flight timed out before reaching the destination.") end
-
-                    local remainingToPoint = flightTargetPosition - root.Position
-                    local pointDistance = remainingToPoint.Magnitude
-                    local tolerance = waypointIndex >= #route and 14 or 11
-                    if pointDistance <= tolerance then
-                        if waypointIndex >= #route then break end
-                        waypointIndex += 1
-                        flightTargetPosition = route[waypointIndex].Position
-                        bestDistance = (flightTargetPosition - root.Position).Magnitude
-                        lastProgressAt = os.clock()
-                    elseif pointDistance < bestDistance - 2 then
-                        bestDistance = pointDistance
-                        lastProgressAt = os.clock()
-                    elseif os.clock() - lastProgressAt > 3.5 and os.clock() - lastReplanAt > 2.5 then
-                        -- If actual flight physics bumps the avatar into geometry, rebuild
-                        -- the remaining 3D route from the current position and keep flying.
-                        lastReplanAt = os.clock()
-                        local replannedRoute, replanMode, replanBlocker = buildNaturalFlightRoute(character, root, destination, rayParams)
-                        if replannedRoute and #replannedRoute > 0 and replanMode == "FlightDetour" then
-                            route = replannedRoute
-                            waypointIndex = 1
-                            flightTargetPosition = route[waypointIndex].Position
-                            bestDistance = (flightTargetPosition - root.Position).Magnitude
-                            lastProgressAt = os.clock()
-                            statusTarget.Text = "Flight path adjusted around " .. tostring(replanBlocker) .. " • continuing..."
-                            statusTarget.TextColor3 = C.accent
-                            pushLog("Natural Flight rerouted around " .. tostring(replanBlocker) .. ".")
-                        elseif os.clock() - lastProgressAt > 45 then
-                            error("No clear airborne detour was found after repeated attempts. Solid collidable walls cannot be passed through without changing game collisions.")
-                        end
-                    elseif os.clock() - lastProgressAt > 45 then
-                        error("No flight progress detected. Check that the game's double-Space + W flight controls are active.")
-                    end
-                    task.wait(0.2)
-                end
-            end, debug.traceback)
-
-            if ManualTweenState.Serial == serial then
-                if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
-                releaseNaturalFlightControls(true)
-                ManualTweenState.Active = false
-                ManualTweenState.Planning = false
-                ManualTweenState.Mode = nil
-                ManualTweenState.Tween = nil
-                ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
-                if okRun and isCurrent() then
-                    local finalRoot = getRoot(player.Character)
-                    if finalRoot and (finalRoot.Position - destination).Magnitude <= 18 then
-                        local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
-                        statusTarget.Text = "Natural Flight arrived at " .. area.Name .. ". " .. equipMessage
-                        statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
-                        pushLog("Natural Flight finished: " .. area.Name .. ". Equipment: " .. equipMessage)
-                    elseif isCurrent() then
-                        statusTarget.Text = "Natural Flight stopped before reaching the destination."
-                        statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-                    end
-                elseif isCurrent() then
-                    local message = tostring(runError)
-                    local shortMessage = string.match(message, "([^\n]+)") or message
-                    statusTarget.Text = "Natural Flight stopped: " .. string.sub(shortMessage, 1, 115)
-                    statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-                    pushLog("Natural Flight stopped: " .. string.sub(shortMessage, 1, 120))
-                end
-            end
-        end)
-        return true
-    end
-
-    ManualTweenState.Mode = "SmoothTween"
-    local routeDescription = "Direct route clear"
-    if routeMode == "Pathfinding" then
-        routeDescription = "Following obstacle-safe path"
-    elseif routeMode == "Detour" then
-        routeDescription = "Following collision-checked detour"
-    elseif routeMode == "FlightDirect" then
-        routeDescription = "Following direct flight route"
-    end
-    statusTarget.Text = routeDescription .. " to " .. area.Name .. " (" .. tostring(#route) .. " segment(s))."
-    statusTarget.TextColor3 = C.accent
-    pushLog("Auto Tween started: " .. area.Name .. " via " .. tostring(routeMode) .. ".")
+    pushLog("TWEEN pressed once: flight request started for " .. area.Name .. ".")
 
     task.spawn(function()
         local okRun, runError = xpcall(function()
-            for index, waypoint in ipairs(route) do
-                if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
-                    error("Movement cancelled by user or replaced.")
-                end
-                if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
-                    error("Character died or respawned during movement.")
-                end
-                if waypoint.Action == Enum.PathWaypointAction.Jump then
-                    humanoid.Jump = true
-                    task.wait(0.12)
-                end
-                local targetPosition = waypoint.Position
-                local segmentDistance = (targetPosition - root.Position).Magnitude
-                if segmentDistance > 1.5 then
-                    local duration = math.clamp(segmentDistance / 65, 0.35, 180)
-                    local targetCFrame = CFrame.new(targetPosition) * root.CFrame.Rotation
-                    local movement = TweenService:Create(root, TweenInfo.new(duration, Enum.EasingStyle.Linear), {CFrame = targetCFrame})
-                    ManualTweenState.Tween = movement
-                    statusTarget.Text = "Tweening to " .. area.Name .. " • waypoint " .. tostring(index) .. "/" .. tostring(#route) .. "."
-                    movement:Play()
-                    local playbackState = movement.Completed:Wait()
-                    if playbackState ~= Enum.PlaybackState.Completed then
-                        error("Tween cancelled or interrupted at waypoint " .. tostring(index) .. ".")
-                    end
-                    if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
-                        error("Movement cancelled by user or replaced.")
-                    end
-                    if player.Character ~= character or humanoid.Health <= 0 or root.Parent ~= character then
-                        error("Character died or respawned during movement.")
-                    end
-                    if (root.Position - targetPosition).Magnitude > 10 then
-                        error("Character was corrected away from waypoint " .. tostring(index) .. ".")
-                    end
-                end
+            local rayParams = RaycastParams.new()
+            rayParams.FilterType = Enum.RaycastFilterType.Exclude
+            rayParams.FilterDescendantsInstances = {character}
+            rayParams.IgnoreWater = true
+            pcall(function() rayParams.RespectCanCollide = true end)
+
+            statusTarget.Text = "Preparing 3D flight route to " .. area.Name .. "..."
+            local route, routeMode, blockingName = buildNaturalFlightRoute(character, root, destination, rayParams)
+            if not isCurrent() or not ManualTweenState.Active or ManualTweenState.Serial ~= serial then
+                error("Movement was stopped while preparing the route.")
             end
+            if type(route) ~= "table" or #route == 0 then
+                route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
+                routeMode = "FlightBestEffort"
+            end
+
+            -- Natural Flight is the only movement mode exposed in this build.
+            local backend = getNaturalFlightBackend()
+            if not backend then
+                error("No supported simulated keyboard input was found. This executor must provide keypress/keyrelease or working VirtualInputManager input.")
+            end
+            ManualTweenState.Planning = false
+            ManualTweenState.Mode = "NaturalFlight"
+            NaturalFlightState.Active = true
+            NaturalFlightState.Backend = backend
+            releaseNaturalFlightControls(false)
+            NaturalFlightState.Active = true
+            NaturalFlightState.Backend = backend
+
+            if routeMode == "FlightDetour" then
+                statusTarget.Text = "Flight route prepared around " .. tostring(blockingName) .. ". Taking off..."
+            elseif routeMode == "FlightBestEffort" then
+                statusTarget.Text = "Complex obstacle layout. Starting flight and continuously retrying route planning..."
+            else
+                statusTarget.Text = "Starting double-Space flight to " .. area.Name .. "..."
+            end
+            statusTarget.TextColor3 = C.accent
+
+            local function characterStillValid()
+                return isCurrent() and ManualTweenState.Active and ManualTweenState.Serial == serial
+                    and player.Character == character and character.Parent ~= nil
+                    and humanoid.Parent ~= nil and humanoid.Health > 0 and root.Parent == character
+            end
+
+            local function isFlightControllerPresent()
+                local flightClasses = {
+                    BodyVelocity = true, BodyPosition = true, BodyGyro = true,
+                    LinearVelocity = true, VectorForce = true, AlignPosition = true,
+                    AlignOrientation = true, AngularVelocity = true,
+                }
+                for _, descendant in ipairs(character:GetDescendants()) do
+                    if flightClasses[descendant.ClassName] then return true end
+                    local lowerName = string.lower(descendant.Name or "")
+                    if string.find(lowerName, "flight", 1, true) or string.find(lowerName, "hover", 1, true) then
+                        if descendant:IsA("Constraint") or descendant:IsA("BodyMover") then return true end
+                    end
+                end
+                local stateOk, state = pcall(function() return humanoid:GetState() end)
+                return stateOk and state == Enum.HumanoidStateType.Flying
+            end
+
+            -- If already airborne, treat that as the first Space press. If the game has
+            -- already created its flight controller, don't send another Space and toggle it off.
+            local stateOk, initialHumanoidState = pcall(function() return humanoid:GetState() end)
+            local initiallyAirborne = humanoid.FloorMaterial == Enum.Material.Air
+                or (stateOk and (initialHumanoidState == Enum.HumanoidStateType.Jumping
+                    or initialHumanoidState == Enum.HumanoidStateType.Freefall
+                    or initialHumanoidState == Enum.HumanoidStateType.Flying))
+            local alreadyFlying = isFlightControllerPresent()
+
+            if not alreadyFlying then
+                if not initiallyAirborne then
+                    statusTarget.Text = "Takeoff 1/2 • jumping..."
+                    if not tapNaturalFlightKey("Space") then error("Could not send the first Space input.") end
+                    local airborneDeadline = os.clock() + 1.25
+                    while characterStillValid() and os.clock() < airborneDeadline do
+                        local currentState = humanoid:GetState()
+                        if humanoid.FloorMaterial == Enum.Material.Air
+                            or currentState == Enum.HumanoidStateType.Freefall
+                            or currentState == Enum.HumanoidStateType.Jumping then
+                            initiallyAirborne = true
+                            break
+                        end
+                        task.wait(0.035)
+                    end
+                    -- Do not abort merely because FloorMaterial/state replication is late.
+                    -- The second tap is still sent; the game's own flight controller decides.
+                    if not initiallyAirborne then task.wait(0.12) end
+                else
+                    task.wait(0.08)
+                end
+                if not characterStillValid() then error("Character changed during takeoff.") end
+                statusTarget.Text = "Takeoff 2/2 • activating flight..."
+                if not tapNaturalFlightKey("Space") then error("Could not send the second Space input.") end
+                task.wait(0.25)
+            else
+                statusTarget.Text = "Existing flight detected • continuing toward " .. area.Name .. "..."
+            end
+            if not characterStillValid() then error("Character changed after takeoff.") end
+
+            local camera = workspace.CurrentCamera
+            if not camera then error("Camera is unavailable.") end
+            NaturalFlightState.Camera = camera
+            NaturalFlightState.CameraRotation = camera.CFrame - camera.CFrame.Position
+            local waypointIndex = 1
+            local flightTargetPosition = route[waypointIndex].Position
+
+            NaturalFlightState.AimConnection = RunService.RenderStepped:Connect(function()
+                if not NaturalFlightState.Active or not isCurrent() or ManualTweenState.Serial ~= serial then return end
+                local currentCamera = workspace.CurrentCamera
+                local currentRoot = getRoot(player.Character)
+                if not currentCamera or not currentRoot then return end
+                local aim = flightTargetPosition - currentRoot.Position
+                if aim.Magnitude > 1 then
+                    local direction = aim.Unit
+                    local up = math.abs(direction:Dot(Vector3.yAxis)) > 0.985 and Vector3.zAxis or Vector3.yAxis
+                    currentCamera.CFrame = CFrame.lookAt(currentCamera.CFrame.Position, currentCamera.CFrame.Position + direction, up)
+                end
+            end)
+
+            if not sendNaturalFlightKey("W", true) then error("Could not hold W for forward flight.") end
+            statusTarget.Text = "FLYING • steering through " .. tostring(#route) .. " route point(s) to " .. area.Name .. "."
+            statusTarget.TextColor3 = C.accent
+            pushLog("Flight controls engaged for " .. area.Name .. " (" .. tostring(routeMode) .. ").")
+
+            local startedAt = os.clock()
+            local hardTimeout = math.clamp(distance / 12 + 180, 240, 1200)
+            local bestDistance = (flightTargetPosition - root.Position).Magnitude
+            local lastProgressAt = os.clock()
+            local lastReplanAt = os.clock()
+            local lastInputRefreshAt = os.clock()
+            local lastStatusAt = 0
+
+            while characterStillValid() do
+                if os.clock() - startedAt > hardTimeout then
+                    error("Flight safety timeout reached before the destination. Press TWEEN again after checking the game's flight control.")
+                end
+
+                local pointDistance = (flightTargetPosition - root.Position).Magnitude
+                local tolerance = waypointIndex >= #route and 16 or 12
+                if pointDistance <= tolerance then
+                    if waypointIndex >= #route then break end
+                    waypointIndex += 1
+                    flightTargetPosition = route[waypointIndex].Position
+                    bestDistance = (flightTargetPosition - root.Position).Magnitude
+                    lastProgressAt = os.clock()
+                elseif pointDistance < bestDistance - 0.65 then
+                    bestDistance = pointDistance
+                    lastProgressAt = os.clock()
+                end
+
+                -- Rebuild from the live position whenever progress stalls. Accept every
+                -- returned route mode (direct, detour, or best-effort), never keep following
+                -- a stale waypoint just because the planner couldn't label a detour.
+                if os.clock() - lastProgressAt >= 4.0 and os.clock() - lastReplanAt >= 1.8 then
+                    lastReplanAt = os.clock()
+                    local replanOk, replannedRoute, replanMode, replanBlocker = pcall(
+                        buildNaturalFlightRoute, character, root, destination, rayParams
+                    )
+                    if replanOk and type(replannedRoute) == "table" and #replannedRoute > 0 then
+                        route = replannedRoute
+                        waypointIndex = 1
+                        flightTargetPosition = route[1].Position
+                        bestDistance = (flightTargetPosition - root.Position).Magnitude
+                        lastProgressAt = os.clock()
+                        statusTarget.Text = "Flight route refreshed • " .. tostring(replanMode) .. " • continuing..."
+                        statusTarget.TextColor3 = C.accent
+                        pushLog("Flight route refreshed for " .. area.Name .. (replanBlocker and (" around " .. tostring(replanBlocker)) or "") .. ".")
+                    else
+                        -- Keep aiming at the final destination while retrying route planning.
+                        route = {{Position = destination, Action = Enum.PathWaypointAction.Walk}}
+                        waypointIndex = 1
+                        flightTargetPosition = destination
+                        bestDistance = (destination - root.Position).Magnitude
+                        lastProgressAt = os.clock()
+                        statusTarget.Text = "No detour found yet • maintaining flight toward destination and retrying..."
+                        statusTarget.TextColor3 = C.accent
+                    end
+                end
+
+                -- Some games/executors drop a held key after focus/input transitions.
+                -- Refresh W periodically; this does not send additional Space presses.
+                if os.clock() - lastInputRefreshAt >= 8.0 then
+                    lastInputRefreshAt = os.clock()
+                    forceReleaseNaturalFlightKey("W")
+                    task.wait(0.05)
+                    if not sendNaturalFlightKey("W", true) then
+                        warn("[RYU Nearby] W input refresh failed; continuing route tracking.")
+                    end
+                end
+
+                if os.clock() - lastStatusAt >= 2.0 then
+                    lastStatusAt = os.clock()
+                    local finalDistance = (destination - root.Position).Magnitude
+                    statusTarget.Text = string.format("FLYING • %.0f studs remaining to %s", finalDistance, area.Name)
+                    statusTarget.TextColor3 = C.accent
+                end
+                task.wait(0.15)
+            end
+            if not characterStillValid() then error("Character died, respawned, or movement was cancelled.") end
         end, debug.traceback)
 
         if ManualTweenState.Serial == serial then
             if activeMovementStatusLabel == statusTarget then activeMovementStatusLabel = nil end
-            ManualTweenState.Tween = nil
+            releaseNaturalFlightControls(true)
             ManualTweenState.Active = false
             ManualTweenState.Planning = false
             ManualTweenState.Mode = nil
+            ManualTweenState.Tween = nil
             ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
             if okRun and isCurrent() then
                 local finalRoot = getRoot(player.Character)
-                if finalRoot and (finalRoot.Position - destination).Magnitude <= 16 then
+                local finalDistance = finalRoot and (finalRoot.Position - destination).Magnitude or math.huge
+                if finalDistance <= 18 then
                     local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
-                    statusTarget.Text = "Arrived at " .. area.Name .. ". " .. equipMessage
+                    statusTarget.Text = "ARRIVED • " .. area.Name .. " • " .. equipMessage
                     statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
-                    pushLog("Auto Tween finished: " .. area.Name .. ". Equipment: " .. equipMessage)
+                    pushLog("Flight arrived at " .. area.Name .. ". Equipment: " .. equipMessage)
                 else
-                    statusTarget.Text = "Tween ended, but the game corrected your position."
+                    statusTarget.Text = string.format("Flight ended %.0f studs from %s; arrival not verified.", finalDistance, area.Name)
                     statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+                    pushLog("Flight ended without arrival verification for " .. area.Name .. ".")
                 end
             elseif isCurrent() then
                 local message = tostring(runError)
                 local shortMessage = string.match(message, "([^\n]+)") or message
-                statusTarget.Text = "Tween stopped: " .. string.sub(shortMessage, 1, 120)
+                statusTarget.Text = "Flight stopped: " .. string.sub(shortMessage, 1, 120)
                 statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-                pushLog("Auto Tween stopped: " .. string.sub(shortMessage, 1, 120))
+                pushLog("Flight stopped: " .. string.sub(shortMessage, 1, 120))
             end
         end
     end)
@@ -1686,301 +1748,7 @@ track(player.CharacterRemoving:Connect(function(character)
     if Preview.Waiting == character then Preview.Waiting = nil end
 end))
 
--- Player ESP: a SelectionBox around each other character plus a BillboardGui
--- containing the player's DisplayName and @Username. All instances are local-only.
-local ESP = {Enabled = false, Visuals = {}, Hooks = {}, Pending = {}}
-local ESP_COLOR = Color3.fromRGB(255, 92, 105)
-local ESP_MAX_DISTANCE = 150
-
--- ESP is deliberately conservative: show a player only when they are nearby
--- and the camera has a clear ray to their character. This is a visibility check,
--- not an anti-detection or account-safety guarantee.
-local function isESPPlayerVisible(character, root, targetPart)
-    if not (character and character.Parent and root and root.Parent and targetPart and targetPart.Parent) then
-        return false
-    end
-
-    local localCharacter = player.Character
-    local localRoot = getRoot(localCharacter)
-    local camera = workspace.CurrentCamera
-    if not (localCharacter and localRoot and camera) then return false end
-    if (root.Position - localRoot.Position).Magnitude > ESP_MAX_DISTANCE then return false end
-
-    local origin = camera.CFrame.Position
-    local direction = targetPart.Position - origin
-    if direction.Magnitude < 0.01 then return true end
-
-    local params = RaycastParams.new()
-    params.FilterType = Enum.RaycastFilterType.Exclude
-    params.FilterDescendantsInstances = {localCharacter}
-    params.IgnoreWater = true
-
-    local ok, result = pcall(function()
-        return workspace:Raycast(origin, direction, params)
-    end)
-    if not ok or not result or not result.Instance then return false end
-    return result.Instance:IsDescendantOf(character)
-end
-
--- Calculate bounds from the avatar's actual body BaseParts in root-local space.
--- Accessories and equipped Tools are excluded so oversized hats/backpacks do not
--- inflate the ESP box. The resulting box follows R6/R15 and scaled avatars.
-local function getESPBodyBounds(character, root)
-    if not (character and root and root:IsA("BasePart")) then return nil end
-    local rootCF = root.CFrame
-    local minX, minY, minZ = math.huge, math.huge, math.huge
-    local maxX, maxY, maxZ = -math.huge, -math.huge, -math.huge
-    local found = false
-
-    for _, part in ipairs(character:GetDescendants()) do
-        if part:IsA("BasePart") then
-            local ancestor = part.Parent
-            local skip = false
-            while ancestor and ancestor ~= character do
-                if ancestor:IsA("Accessory") or ancestor:IsA("Tool") then
-                    skip = true
-                    break
-                end
-                ancestor = ancestor.Parent
-            end
-            if not skip then
-                found = true
-                local half = part.Size * 0.5
-                for sx = -1, 1, 2 do
-                    for sy = -1, 1, 2 do
-                        for sz = -1, 1, 2 do
-                            local worldCorner = part.CFrame:PointToWorldSpace(Vector3.new(half.X * sx, half.Y * sy, half.Z * sz))
-                            local localCorner = rootCF:PointToObjectSpace(worldCorner)
-                            minX, minY, minZ = math.min(minX, localCorner.X), math.min(minY, localCorner.Y), math.min(minZ, localCorner.Z)
-                            maxX, maxY, maxZ = math.max(maxX, localCorner.X), math.max(maxY, localCorner.Y), math.max(maxZ, localCorner.Z)
-                        end
-                    end
-                end
-            end
-        end
-    end
-
-    if not found then return CFrame.new(0, 1.5, 0), Vector3.new(4, 6, 2) end
-    local center = Vector3.new((minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5)
-    local size = Vector3.new(maxX - minX, maxY - minY, maxZ - minZ) + Vector3.new(0.18, 0.22, 0.18)
-    -- Guard against broken/temporary character part sizes while loading.
-    size = Vector3.new(math.clamp(size.X, 1.5, 12), math.clamp(size.Y, 3, 18), math.clamp(size.Z, 1, 12))
-    return CFrame.new(center), size, maxY
-end
-
-local function destroyESPVisual(other)
-    local entry = ESP.Visuals[other]
-    if not entry then return end
-    ESP.Visuals[other] = nil
-    if entry.Box then pcall(function() entry.Box:Destroy() end) end
-    if entry.Billboard then pcall(function() entry.Billboard:Destroy() end) end
-end
-
-local function attachESP(other, character)
-    if not ESP.Enabled or other == player or not character then return end
-    destroyESPVisual(other)
-    ESP.Pending[other] = (ESP.Pending[other] or 0) + 1
-    local pendingId = ESP.Pending[other]
-    task.spawn(function()
-        local head = character:FindFirstChild("Head")
-        if not head then
-            pcall(function() head = character:WaitForChild("Head", 6) end)
-        end
-        local root = getRoot(character)
-        local humanoid = character:FindFirstChildOfClass("Humanoid")
-        if not head then head = root end
-        if not (ESP.Enabled and isCurrent() and ESP.Pending[other] == pendingId
-            and other.Character == character and character:IsDescendantOf(workspace)
-            and root and root:IsA("BasePart") and head and head:IsA("BasePart")
-            and humanoid and humanoid.Health > 0) then
-            return
-        end
-
-        local box, billboard
-        local ok, err = pcall(function()
-            box = Instance.new("BoxHandleAdornment")
-            box.Name = "RYUNearbyPlayerESPBox"
-            box.Adornee = root
-            box.Color3 = ESP_COLOR
-            box.Transparency = 0
-            -- Depth-tested: geometry between the camera and player hides the box.
-            box.AlwaysOnTop = false
-            box.ZIndex = 2
-            local boundsCFrame, boundsSize, boundsTopY = getESPBodyBounds(character, root)
-            box.CFrame = boundsCFrame or CFrame.new(0, 1.5, 0)
-            box.Size = boundsSize or Vector3.new(4, 6, 2)
-            box.Parent = workspace
-
-            billboard = Instance.new("BillboardGui")
-            billboard.Name = "RYUNearbyPlayerESPTag"
-            billboard.Adornee = head
-            billboard.Size = UDim2.fromOffset(190, 44)
-            local headLocalY = root.CFrame:PointToObjectSpace(head.Position).Y
-            billboard.StudsOffset = Vector3.new(0, math.max(1.5, (boundsTopY or (headLocalY + head.Size.Y * 0.5)) - headLocalY + 0.45), 0)
-            -- Depth-tested and distance-limited; never draw the tag through walls.
-            billboard.AlwaysOnTop = false
-            billboard.LightInfluence = 0
-            billboard.MaxDistance = ESP_MAX_DISTANCE
-            billboard.Enabled = false
-            billboard.Parent = playerGui
-
-            local background = Instance.new("Frame")
-            background.Name = "TagBackground"
-            background.Size = UDim2.fromScale(1, 1)
-            background.BackgroundColor3 = Color3.fromRGB(12, 10, 14)
-            background.BackgroundTransparency = 0.22
-            background.BorderSizePixel = 0
-            background.Parent = billboard
-            local corner = Instance.new("UICorner")
-            corner.CornerRadius = UDim.new(0, 7)
-            corner.Parent = background
-            local outline = Instance.new("UIStroke")
-            outline.Color = ESP_COLOR
-            outline.Thickness = 1
-            outline.Transparency = 0.15
-            outline.Parent = background
-
-            local display = Instance.new("TextLabel")
-            display.Name = "DisplayName"
-            display.Position = UDim2.fromOffset(5, 3)
-            display.Size = UDim2.new(1, -10, 0, 20)
-            display.BackgroundTransparency = 1
-            display.Font = Enum.Font.GothamBold
-            display.TextSize = 13
-            display.TextColor3 = Color3.fromRGB(255, 245, 246)
-            display.TextStrokeTransparency = 0.65
-            display.TextTruncate = Enum.TextTruncate.AtEnd
-            display.TextXAlignment = Enum.TextXAlignment.Center
-            display.Parent = background
-
-            local username = Instance.new("TextLabel")
-            username.Name = "Username"
-            username.Position = UDim2.fromOffset(5, 22)
-            username.Size = UDim2.new(1, -10, 0, 17)
-            username.BackgroundTransparency = 1
-            username.Font = Enum.Font.Gotham
-            username.TextSize = 10
-            username.TextColor3 = Color3.fromRGB(205, 190, 195)
-            username.TextStrokeTransparency = 0.75
-            username.TextTruncate = Enum.TextTruncate.AtEnd
-            username.TextXAlignment = Enum.TextXAlignment.Center
-            username.Parent = background
-        end)
-        if not ok then
-            if box then pcall(function() box:Destroy() end) end
-            if billboard then pcall(function() billboard:Destroy() end) end
-            warn("[RYU Nearby] ESP attach failed for " .. tostring(other.Name) .. ": " .. tostring(err))
-            return
-        end
-
-        if not ESP.Enabled or other.Character ~= character or not isCurrent() then
-            pcall(function() box:Destroy() end)
-            pcall(function() billboard:Destroy() end)
-            return
-        end
-        local background = billboard:FindFirstChild("TagBackground")
-        local display = background and background:FindFirstChild("DisplayName")
-        local username = background and background:FindFirstChild("Username")
-        if display then display.Text = (other.DisplayName ~= "" and other.DisplayName) or other.Name end
-        if username then username.Text = "@" .. other.Name end
-        local entry = {Character = character, Root = root, Head = head, Box = box, Billboard = billboard}
-        local initiallyVisible = isESPPlayerVisible(character, root, head)
-        box.Visible = initiallyVisible
-        billboard.Enabled = initiallyVisible
-        ESP.Visuals[other] = entry
-        table.insert(genv.RYU_NEARBY_ESP_OBJECTS, box)
-        table.insert(genv.RYU_NEARBY_ESP_OBJECTS, billboard)
-
-        -- Refresh from body-part corners so R6/R15 and avatar scaling are fitted
-        -- closely, without an oversized accessory distorting the whole box.
-        task.spawn(function()
-            while ESP.Enabled and isCurrent() and ESP.Visuals[other] == entry do
-                if other.Character ~= character or not character.Parent or not root.Parent or not box.Parent or not billboard.Parent then
-                    break
-                end
-                local currentHead = character:FindFirstChild("Head") or root
-                local humanoidNow = character:FindFirstChildOfClass("Humanoid")
-                local lineOfSight = humanoidNow and humanoidNow.Health > 0
-                    and isESPPlayerVisible(character, root, currentHead)
-                -- Both visuals are hidden when out of range, behind geometry, or dead.
-                pcall(function()
-                    box.Visible = lineOfSight == true
-                    billboard.Enabled = lineOfSight == true
-                end)
-
-                local okBounds, boundsCFrame, boundsSize, boundsTopY = pcall(getESPBodyBounds, character, root)
-                if okBounds and boundsCFrame and boundsSize then
-                    pcall(function()
-                        box.CFrame = boundsCFrame
-                        box.Size = boundsSize
-                        local headLocalY = root.CFrame:PointToObjectSpace(currentHead.Position).Y
-                        billboard.StudsOffset = Vector3.new(0, math.max(1.5, (boundsTopY or headLocalY) - headLocalY + 0.45), 0)
-                    end)
-                end
-                task.wait(0.25)
-            end
-        end)
-    end)
-end
-
-local function stopWatchingPlayer(other)
-    destroyESPVisual(other)
-    local hooks = ESP.Hooks[other]
-    if hooks then
-        for _, connection in pairs(hooks) do
-            if connection then pcall(function() connection:Disconnect() end) end
-        end
-    end
-    ESP.Hooks[other] = nil
-    ESP.Pending[other] = nil
-end
-
-local function watchPlayerESP(other)
-    if not ESP.Enabled or other == player or ESP.Hooks[other] then return end
-    local hooks = {}
-    hooks.CharacterAdded = other.CharacterAdded:Connect(function(character)
-        destroyESPVisual(other)
-        attachESP(other, character)
-    end)
-    hooks.CharacterRemoving = other.CharacterRemoving:Connect(function()
-        destroyESPVisual(other)
-        ESP.Pending[other] = (ESP.Pending[other] or 0) + 1
-    end)
-    hooks.DisplayName = other:GetPropertyChangedSignal("DisplayName"):Connect(function()
-        local entry = ESP.Visuals[other]
-        if entry and entry.Billboard then
-            local background = entry.Billboard:FindFirstChild("TagBackground")
-            local label = background and background:FindFirstChild("DisplayName")
-            if label then label.Text = (other.DisplayName ~= "" and other.DisplayName) or other.Name end
-        end
-    end)
-    ESP.Hooks[other] = hooks
-    if other.Character then attachESP(other, other.Character) end
-end
-
-setESPEnabled = function(value)
-    ESP.Enabled = value == true
-    if ESP.Enabled then
-        for _, other in ipairs(Players:GetPlayers()) do watchPlayerESP(other) end
-        pushLog("ESP ON • visible players only • 150-stud limit")
-    else
-        local tracked = {}
-        for other in pairs(ESP.Hooks) do tracked[#tracked + 1] = other end
-        for other in pairs(ESP.Visuals) do
-            if not table.find(tracked, other) then tracked[#tracked + 1] = other end
-        end
-        for _, other in ipairs(tracked) do stopWatchingPlayer(other) end
-        table.clear(genv.RYU_NEARBY_ESP_OBJECTS)
-        pushLog("Player ESP disabled • all boxes and tags removed")
-    end
-end
-
-track(Players.PlayerAdded:Connect(function(other)
-    if ESP.Enabled then watchPlayerESP(other) end
-end))
-track(Players.PlayerRemoving:Connect(function(other)
-    stopWatchingPlayer(other)
-end))
+-- ESP implementation removed: this build has no ESP controls or ESP workers.
 
 local function setRadiusFromX(x)
     local alpha = math.clamp((x - radiusTrack.AbsolutePosition.X) / math.max(1, radiusTrack.AbsoluteSize.X), 0, 1)
@@ -2044,14 +1812,7 @@ setAutoInvisible = makeToggleRow(safetyCard, 130, "◌", "Auto Invisibility", "U
     saveConfig()
 end)
 
-local espCard = makeCard(4, "PLAYER ESP", 94)
-local setESP = makeToggleRow(espCard, 30, "E", "Player ESP", "Visible players only • hidden behind walls • 150-stud limit. Starts OFF each run.", CONFIG.ESP_ENABLED, function(value)
-    CONFIG.ESP_ENABLED = value
-    if setESPEnabled then setESPEnabled(value) end
-    saveConfig()
-end)
-
-local statusCard2 = makeCard(5, "ACTIVITY LOG", 54)
+local statusCard2 = makeCard(4, "ACTIVITY LOG", 54)
 statusLog = make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Ready. Three cyan rings follow your character independently.", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, statusCard2)
 
 -- Training locations copied from the uploaded RYU Hub source's ALL_LOCATIONS and STAT_OPTIONS.
@@ -2084,33 +1845,65 @@ local TRAINING_AREAS = {
     {Name = "Jump Force", Group = "JF", Position = Vector3.new(-460, 262, 1484)},
 }
 selectedTrainingArea = TRAINING_AREAS[1]
+for _, savedArea in ipairs(TRAINING_AREAS) do
+    if savedArea.Name == CONFIG.SELECTED_TRAINING_AREA then
+        selectedTrainingArea = savedArea
+        break
+    end
+end
+CONFIG.SELECTED_TRAINING_AREA = selectedTrainingArea.Name
+local validTrainingFilters = {ALL = true, BT = true, FS = true, PSY = true, MS = true, JF = true}
+if not validTrainingFilters[CONFIG.TRAINING_AREA_FILTER] then CONFIG.TRAINING_AREA_FILTER = "ALL" end
 
 local tweenInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 62), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, autoTweenContent)
 round(tweenInfoCard, 14)
 border(tweenInfoCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "MANUAL TRAINING AREA MOVEMENT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, tweenInfoCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select a destination, then press TWEEN. After arrival, the selected hotbar training tool is verified and optional WEIGHTS support is applied. No farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Filter by stat, select the destination, then press TWEEN. After arrival is verified, the matching training tool is equipped and checked; optional WEIGHTS support is then applied. No farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
 
-local areaSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 288), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+local areaSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 334), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(areaSelectCard, 14)
 border(areaSelectCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "SELECT TRAINING AREA  •  25 DESTINATIONS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, areaSelectCard)
-local areaSearchBox = make("TextBox", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 29), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, Text = "", PlaceholderText = "Search by area name or stat (BT / FS / PSY / MS / JF)...", PlaceholderColor3 = C.sub, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left}, areaSelectCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "CHOOSE STAT + TRAINING AREA  •  25 DESTINATIONS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, areaSelectCard)
+local areaSearchBox = make("TextBox", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 29), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, Text = CONFIG.TRAINING_AREA_SEARCH or "", PlaceholderText = "Search area name or requirement...", PlaceholderColor3 = C.sub, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left}, areaSelectCard)
 round(areaSearchBox, 8)
 make("UIPadding", {PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9)}, areaSearchBox)
-local selectedAreaLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 65), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Selected: " .. selectedTrainingArea.Name .. "  •  " .. selectedTrainingArea.Group, TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, areaSelectCard)
-local areaList = make("ScrollingFrame", {Position = UDim2.fromOffset(13, 87), Size = UDim2.new(1, -26, 0, 185), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, areaSelectCard)
+local areaFilterBar = make("Frame", {Position = UDim2.fromOffset(13, 65), Size = UDim2.new(1, -26, 0, 22), BackgroundTransparency = 1}, areaSelectCard)
+local areaFilterButtons = {}
+local refreshAreaFilterButtons
+local refreshAreaRows
+for filterIndex, filterName in ipairs({"ALL", "BT", "FS", "PSY", "MS", "JF"}) do
+    local filterButton = make("TextButton", {Position = UDim2.new((filterIndex - 1) / 6, 0, 0, 0), Size = UDim2.new(1 / 6, -4, 1, 0), BackgroundColor3 = CONFIG.TRAINING_AREA_FILTER == filterName and C.btnActive or C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = filterName, TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBlack}, areaFilterBar)
+    round(filterButton, 6)
+    filterButton.Activated:Connect(function()
+        CONFIG.TRAINING_AREA_FILTER = filterName
+        if refreshAreaFilterButtons then refreshAreaFilterButtons() end
+        if refreshAreaRows then refreshAreaRows() end
+        scheduleSaveConfig()
+    end)
+    areaFilterButtons[filterName] = filterButton
+end
+refreshAreaFilterButtons = function()
+    for filterName, filterButton in pairs(areaFilterButtons) do
+        filterButton.BackgroundColor3 = CONFIG.TRAINING_AREA_FILTER == filterName and C.btnActive or C.btnIdle
+    end
+end
+local selectedAreaLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 93), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "Selected: " .. selectedTrainingArea.Name .. "  •  " .. selectedTrainingArea.Group, TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, areaSelectCard)
+local areaList = make("ScrollingFrame", {Position = UDim2.fromOffset(13, 115), Size = UDim2.new(1, -26, 0, 207), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, areaSelectCard)
 round(areaList, 8)
 make("UIListLayout", {Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder}, areaList)
 make("UIPadding", {PaddingTop = UDim.new(0, 5), PaddingLeft = UDim.new(0, 5), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 5)}, areaList)
 local areaRows = {}
 local noAreaResults = make("TextLabel", {Size = UDim2.new(1, -10, 0, 28), BackgroundTransparency = 1, Text = "No matching training area.", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, Visible = false}, areaList)
-local function refreshAreaRows()
+refreshAreaRows = function()
     local query = string.lower(areaSearchBox.Text or "")
+    local categoryFilter = CONFIG.TRAINING_AREA_FILTER or "ALL"
     local visibleCount = 0
     for _, record in ipairs(areaRows) do
+        local categoryMatches = categoryFilter == "ALL" or record.Area.Group == categoryFilter
         local searchText = string.lower(record.Area.Name .. " " .. record.Area.Group)
-        local show = query == "" or string.find(searchText, query, 1, true) ~= nil
+        local searchMatches = query == "" or string.find(searchText, query, 1, true) ~= nil
+        local show = categoryMatches and searchMatches
         record.Button.Visible = show
         if show then visibleCount += 1 end
         record.Button.BackgroundColor3 = (selectedTrainingArea == record.Area) and C.btnActive or C.btnIdle
@@ -2122,12 +1915,19 @@ for index, area in ipairs(TRAINING_AREAS) do
     round(rowButton, 7)
     rowButton.Activated:Connect(function()
         selectedTrainingArea = area
+        CONFIG.SELECTED_TRAINING_AREA = area.Name
         selectedAreaLabel.Text = "Selected: " .. area.Name .. "  •  " .. area.Group
         refreshAreaRows()
+        saveConfig()
     end)
     table.insert(areaRows, {Area = area, Button = rowButton})
 end
-track(areaSearchBox:GetPropertyChangedSignal("Text"):Connect(refreshAreaRows))
+track(areaSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    CONFIG.TRAINING_AREA_SEARCH = areaSearchBox.Text
+    refreshAreaRows()
+    scheduleSaveConfig()
+end))
+refreshAreaFilterButtons()
 refreshAreaRows()
 
 local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 126), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
@@ -2138,16 +1938,17 @@ local tweenSelectedButton = make("TextButton", {Position = UDim2.fromOffset(13, 
 round(tweenSelectedButton, 9)
 local stopSelectedButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 31), Size = UDim2.new(0.5, -18, 0, 31), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "STOP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, tweenControlsCard)
 round(stopSelectedButton, 9)
-local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.pillOn, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT: LOCKED ON  •  DOUBLE SPACE + W", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
+local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.pillOn, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT: ON  •  DOUBLE SPACE + W", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
 round(naturalFlightToggleButton, 7)
-tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Flight-only mode is locked ON: TWEEN double-Spaces and flies to the selected area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Press TWEEN once to start flight; STOP cancels.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
 naturalFlightMode = true
-naturalFlightToggleButton.Text = "NATURAL FLIGHT: LOCKED ON  •  DOUBLE SPACE + W"
+naturalFlightToggleButton.Text = "NATURAL FLIGHT: ON  •  DOUBLE SPACE + W"
 naturalFlightToggleButton.BackgroundColor3 = C.pillOn
 naturalFlightToggleButton.TextColor3 = C.text
 naturalFlightToggleButton.Activated:Connect(function()
     naturalFlightMode = true
-    tweenStatusLabel.Text = "Flight-only movement is locked ON. Walking Tween and walk-pathfinding are disabled."
+    scheduleSaveConfig()
+    tweenStatusLabel.Text = "Natural Flight is ON. One TWEEN click starts the selected flight route; STOP cancels."
     tweenStatusLabel.TextColor3 = C.accent
     if npcModeLabel and npcModeLabel.Parent then
         npcModeLabel.Text = "Shared movement mode: NATURAL FLIGHT ONLY (walking disabled)."
@@ -2175,6 +1976,10 @@ local NPC_SPOTS = {
     {Name = "Slayer", Position = Vector3.new(967, 248, -2571)},
 }
 local selectedNpcSpot = NPC_SPOTS[1]
+for _, savedSpot in ipairs(NPC_SPOTS) do
+    if savedSpot.Name == CONFIG.SELECTED_NPC_SPOT then selectedNpcSpot = savedSpot break end
+end
+CONFIG.SELECTED_NPC_SPOT = selectedNpcSpot.Name
 
 local npcInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 62), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, npcsContent)
 round(npcInfoCard, 14)
@@ -2186,7 +1991,7 @@ local npcSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 
 round(npcSelectCard, 14)
 border(npcSelectCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "SELECT NPC LOCATION  •  8 DESTINATIONS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, npcSelectCard)
-local npcSearchBox = make("TextBox", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 29), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, Text = "", PlaceholderText = "Search NPC (Bully / Gangster / Primal / ...)...", PlaceholderColor3 = C.sub, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left}, npcSelectCard)
+local npcSearchBox = make("TextBox", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 29), BackgroundColor3 = C.cardAlt, BorderSizePixel = 0, Text = CONFIG.NPC_SEARCH or "", PlaceholderText = "Search NPC (Bully / Gangster / Primal / ...)...", PlaceholderColor3 = C.sub, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.Gotham, ClearTextOnFocus = false, TextXAlignment = Enum.TextXAlignment.Left}, npcSelectCard)
 round(npcSearchBox, 8)
 make("UIPadding", {PaddingLeft = UDim.new(0, 9), PaddingRight = UDim.new(0, 9)}, npcSearchBox)
 local function formatNpcPosition(position)
@@ -2217,12 +2022,18 @@ for index, spot in ipairs(NPC_SPOTS) do
     round(rowButton, 7)
     rowButton.Activated:Connect(function()
         selectedNpcSpot = spot
+        CONFIG.SELECTED_NPC_SPOT = spot.Name
         selectedNpcLabel.Text = "Selected: " .. spot.Name .. "  •  " .. positionText
         refreshNpcRows()
+        saveConfig()
     end)
     table.insert(npcRows, {Spot = spot, Button = rowButton})
 end
-track(npcSearchBox:GetPropertyChangedSignal("Text"):Connect(refreshNpcRows))
+track(npcSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    CONFIG.NPC_SEARCH = npcSearchBox.Text
+    refreshNpcRows()
+    scheduleSaveConfig()
+end))
 refreshNpcRows()
 
 local npcControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 126), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, npcsContent)
@@ -2285,7 +2096,10 @@ local function applyWeightToCurrentAreaIfReady(category)
     task.spawn(function()
         local ok, message
         if CONFIG[WEIGHT_RULES[category].EnabledKey] then
-            ok, message = applyWeightSupportForArea(selected, character)
+            local weightOk, weightMessage = applyWeightSupportForArea(selected, character)
+            local toolOk, toolMessage = equipBaseTrainingTool(category, character)
+            ok = weightOk and toolOk
+            message = tostring(toolMessage) .. " " .. tostring(weightMessage)
         else
             ok, message = removeWeightToolForCategory(category, character)
             appliedWeightState[category] = nil
@@ -2352,7 +2166,7 @@ local weightToolCard = make("Frame", {LayoutOrder = 7, Size = UDim2.new(1, 0, 0,
 round(weightToolCard, 12)
 border(weightToolCard)
 make("TextLabel", {Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 0, 16), BackgroundTransparency = 1, Text = "TRAINING TOOL AUTO-EQUIP", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, weightToolCard)
-make("TextLabel", {Position = UDim2.fromOffset(12, 27), Size = UDim2.new(1, -70, 0, 46), BackgroundTransparency = 1, Text = "ON: after arrival, FS presses 1 and verifies Fist Training; BT presses 2 and verifies a Tool is held (the source does not name BT's normal tool); PSY presses 3 and verifies Meditate.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightToolCard)
+make("TextLabel", {Position = UDim2.fromOffset(12, 27), Size = UDim2.new(1, -70, 0, 46), BackgroundTransparency = 1, Text = "ON: after verified arrival, FS selects slot 1 and verifies Fist Training; BT selects slot 2 and verifies a held Tool (the source does not name its normal BT tool); PSY selects slot 3 and verifies Meditate. If a slot fails, FS/PSY fall back to the exact tool name. MS/JF have no base hotbar tool defined in the source.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightToolCard)
 local autoEquipToggle = make("TextButton", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -12, 0.5, 0), Size = UDim2.fromOffset(42, 23), BackgroundColor3 = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and C.pillOn or C.pillOff, BorderSizePixel = 0, AutoButtonColor = false, Text = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and "ON" or "OFF", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBlack}, weightToolCard)
 round(autoEquipToggle, 7)
 autoEquipToggle.Activated:Connect(function()
@@ -2807,8 +2621,7 @@ setAutoHop(CONFIG.AUTO_HOP_ENABLED, true)
 setAutoRejoin(CONFIG.AUTO_REJOIN, true)
 setReturnPosition(CONFIG.AUTO_RETURN_POSITION, true)
 setAutoInvisible(CONFIG.AUTO_INVISIBLE, true)
-setESP(CONFIG.ESP_ENABLED, true)
-setESPEnabled(CONFIG.ESP_ENABLED)
+switchPage(CONFIG.LAST_PAGE)
 
 -- Window drag, persistent reopen button, and keyboard show/hide shortcut.
 -- The reopen control lives in its own ScreenGui above the main UI, so it remains
@@ -2826,7 +2639,11 @@ track(topBar.InputBegan:Connect(function(input)
             dragStart = input.Position
             startPosition = win.Position
             input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then dragging = false end
+                if input.UserInputState == Enum.UserInputState.End then
+                    dragging = false
+                    CONFIG.WINDOW_POSITION = {XScale = win.Position.X.Scale, XOffset = win.Position.X.Offset, YScale = win.Position.Y.Scale, YOffset = win.Position.Y.Offset}
+                    saveConfig()
+                end
             end)
         end
     end
@@ -2938,7 +2755,10 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     end
 end))
 closeButton.Activated:Connect(function()
-    if type(writefile) == "function" then saveConfig() end
+    if type(writefile) == "function" then
+        CONFIG.WINDOW_POSITION = {XScale = win.Position.X.Scale, XOffset = win.Position.X.Offset, YScale = win.Position.Y.Scale, YOffset = win.Position.Y.Offset}
+        saveConfig()
+    end
     genv.RYU_NEARBY_TOKEN = nil
     gui:Destroy()
 end)
@@ -2952,7 +2772,6 @@ gui.Destroying:Connect(function()
     if genv.RYU_NEARBY_GUI == gui then genv.RYU_NEARBY_GUI = nil end
     if genv.RYU_NEARBY_REOPEN_GUI == reopenGui then genv.RYU_NEARBY_REOPEN_GUI = nil end
     if reopenGui and reopenGui.Parent then pcall(function() reopenGui:Destroy() end) end
-    if setESPEnabled then pcall(setESPEnabled, false) end
     destroyPreview()
     if type(genv.RYU_NEARBY_CONNECTIONS) == "table" then
         for _, connection in ipairs(genv.RYU_NEARBY_CONNECTIONS) do pcall(function() connection:Disconnect() end) end
@@ -2964,5 +2783,11 @@ track(gui.AncestryChanged:Connect(function(_, parent)
 end))
 
 saveConfig()
-pushLog("Ready • RightControl hides/shows UI; reopen button stays available")
+task.spawn(function()
+    while isCurrent() and gui.Parent do
+        task.wait(15)
+        if isCurrent() and gui.Parent then saveConfig() end
+    end
+end)
+pushLog("Ready • settings, selected training area, category filter, NPC choice, page and window position auto-save")
 print("[RYU Nearby] Loaded. RightControl hides/shows the UI; use the persistent RYU reopen button if minimized.")
