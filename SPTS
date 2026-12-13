@@ -2194,20 +2194,21 @@ local function isFriend(other)
 end
 local function findNearestPlayer()
     -- Only measure live, fully replicated character roots. This avoids stale/dead
-    -- character positions being treated as a player entering the detection sphere.
+    -- character positions being treated as players entering the detection sphere.
     local myCharacter = player.Character
     local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
     local myRoot = myCharacter and getRoot(myCharacter)
     if not (myCharacter and myCharacter:IsDescendantOf(workspace)
         and myHumanoid and myHumanoid.Health > 0
         and myRoot and myRoot:IsA("BasePart") and myRoot:IsDescendantOf(workspace)) then
-        return nil, nil
+        return nil, nil, {}
     end
 
     local myPosition = myRoot.Position
     local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, 25, 5000)
     local radiusSquared = radius * radius
     local nearest, nearestDistance = nil, math.huge
+    local insidePlayers = {}
 
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= player then
@@ -2220,17 +2221,32 @@ local function findNearestPlayer()
                 -- Full 3D distance: the radius preview is spherical, not a flat XZ circle.
                 local offset = root.Position - myPosition
                 local distanceSquared = offset:Dot(offset)
-                -- Only query the friend relationship for players actually inside the radius.
-                if distanceSquared <= radiusSquared and distanceSquared < nearestDistance
-                    and not isFriend(other) then
-                    nearest, nearestDistance = other, distanceSquared
+                -- Only perform the friend lookup for an initially in-range player.
+                -- IsFriendsWith may yield, so revalidate both characters and recalculate
+                -- distance afterward to avoid recording stale positions or departed players.
+                if distanceSquared <= radiusSquared and not isFriend(other)
+                    and other.Parent == Players and other.Character == character
+                    and player.Character == myCharacter
+                    and character:IsDescendantOf(workspace) and humanoid.Health > 0
+                    and root:IsDescendantOf(workspace)
+                    and myCharacter:IsDescendantOf(workspace) and myHumanoid.Health > 0
+                    and myRoot:IsDescendantOf(workspace) then
+                    local liveOffset = root.Position - myRoot.Position
+                    local liveDistanceSquared = liveOffset:Dot(liveOffset)
+                    if liveDistanceSquared <= radiusSquared then
+                        local distance = math.sqrt(liveDistanceSquared)
+                        insidePlayers[other.UserId] = {Player = other, Distance = distance}
+                        if liveDistanceSquared < nearestDistance then
+                            nearest, nearestDistance = other, liveDistanceSquared
+                        end
+                    end
                 end
             end
         end
     end
 
-    if nearest then return nearest, math.sqrt(nearestDistance) end
-    return nil, nil
+    if nearest then return nearest, math.sqrt(nearestDistance), insidePlayers end
+    return nil, nil, insidePlayers
 end
 
 captureReturnPosition = function()
@@ -3049,7 +3065,7 @@ if LT.refreshDashboard then LT.refreshDashboard() end
 if player.Character then queuePreview(player.Character) end
 
 -- Public-server selection and nearby-triggered hop. HTTP failures safely fall back to Roblox matchmaking.
-Hop = {Busy = false, LastAt = 0, Serial = 0, Recent = {}, Cooldown = 10}
+Hop = {Busy = false, LastAt = -math.huge, Serial = 0, Recent = {}, Cooldown = 10}
 end -- WEIGHTS page scope
 
 do -- server hop, rejoin, invisibility and saved-position worker scope
@@ -3506,23 +3522,59 @@ startSavedAutoTweenOnJoin()
 LT.doHop = doHop
 end -- server hop, rejoin, invisibility and saved-position worker scope
 
--- Nearby detection is scanned 10 times per second so players entering the radius
--- are noticed promptly. UI labels remain on a 0.5-second refresh to avoid needless redraws.
-LT.nearbyDetection = {NextUiUpdate = 0}
+-- Nearby detection is scanned 10 times per second. Entry tracking prevents a player
+-- who simply remains inside the radius from causing another hop after every cooldown.
+-- UI labels remain on a 0.5-second refresh to avoid needless redraws.
+LT.nearbyDetection = {NextUiUpdate = 0, Inside = {}, PendingEntries = {}}
 task.spawn(function()
     while isCurrent() and gui.Parent do
-        local other, distance = findNearestPlayer()
+        local other, distance, insidePlayers = findNearestPlayer()
+        insidePlayers = type(insidePlayers) == "table" and insidePlayers or {}
+        local detection = LT.nearbyDetection
 
-        -- Trigger from the live scan, not from the slower UI refresh timer.
-        if other and distance and CONFIG.AUTO_HOP_ENABLED
-            and not autoTweenJoinPending and not ManualTweenState.Active
-            and not ReturnState.Restoring and not Hop.Busy
-            and (os.clock() - Hop.LastAt) >= (Hop.Cooldown or 10) then
-            LT.doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
+        if not CONFIG.AUTO_HOP_ENABLED then
+            -- Re-enabling Auto Hop treats players currently inside as a fresh scan,
+            -- matching the original behavior for already-nearby players.
+            table.clear(detection.Inside)
+            table.clear(detection.PendingEntries)
+        else
+            -- An entry remains pending during the cooldown, but is discarded if
+            -- that player leaves before a hop can begin.
+            for userId in pairs(detection.PendingEntries) do
+                if not insidePlayers[userId] then
+                    detection.PendingEntries[userId] = nil
+                end
+            end
+
+            -- Queue only transitions from outside to inside, not persistent presence.
+            for userId in pairs(insidePlayers) do
+                if not detection.Inside[userId] then
+                    detection.PendingEntries[userId] = true
+                end
+            end
+            detection.Inside = insidePlayers
+
+            if next(detection.PendingEntries) ~= nil
+                and not autoTweenJoinPending and not ManualTweenState.Active
+                and not ReturnState.Restoring and not Hop.Busy
+                and (os.clock() - Hop.LastAt) >= (Hop.Cooldown or 10) then
+                local triggerPlayer, triggerDistance = nil, math.huge
+                for userId in pairs(detection.PendingEntries) do
+                    local entry = insidePlayers[userId]
+                    if entry and entry.Player and entry.Distance < triggerDistance then
+                        triggerPlayer, triggerDistance = entry.Player, entry.Distance
+                    end
+                end
+                if triggerPlayer and LT.doHop(triggerPlayer.Name .. " at " .. string.format("%.0f studs", triggerDistance)) then
+                    -- One hop handles all currently queued entrants. Entrants that
+                    -- appear during a later scan are retained as separate pending events.
+                    table.clear(detection.PendingEntries)
+                end
+            end
         end
 
         local now = os.clock()
-        if now >= (LT.nearbyDetection.NextUiUpdate or 0) then
+        if now >= (detection.NextUiUpdate or 0) then
             if other and distance then
                 nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
                 nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -3543,7 +3595,7 @@ task.spawn(function()
             end
             updatePreview()
             if LT.refreshDashboard then LT.refreshDashboard() end
-            LT.nearbyDetection.NextUiUpdate = now + 0.5
+            detection.NextUiUpdate = now + 0.5
         end
 
         task.wait(0.1)
