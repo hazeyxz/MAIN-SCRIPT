@@ -31,6 +31,8 @@ local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial 
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
 local naturalFlightMode = true
 local selectedTrainingArea = nil
+local autoTweenJoinPending = false -- blocks Auto Hop until the saved one-shot destination starts or is skipped
+local refreshWeightRows = nil -- assigned after the WEIGHTS page is built
 
 -- Single-instance cleanup: stop any movement/held flight key from the previous run first.
 local genv = (type(getgenv) == "function" and getgenv()) or _G
@@ -165,7 +167,7 @@ end
 
 -- Only settings needed by the remaining features.
 local CONFIG = {
-    CONFIG_VERSION = 2,
+    CONFIG_VERSION = 3,
     AUTO_HOP_ENABLED = false,
     AUTO_HOP_RADIUS = 120,
     AUTO_HOP_IGNORE_FRIENDS = true,
@@ -174,7 +176,8 @@ local CONFIG = {
     AUTO_INVISIBLE = true,
     AUTO_EQUIP_TRAINING_TOOLS = true,
     WEIGHT_SUPPORT_FS = false,
-    WEIGHT_SUPPORT_BT = false,
+    WEIGHT_SUPPORT_BT = true, -- v3 enables automatic best-available BT chain selection by default
+    BT_WEIGHT_AUTO = true, -- choose highest BT chain tier the player's current BT stat qualifies for
     WEIGHT_SUPPORT_PSY = false,
     WEIGHT_SUPPORT_MS = false,
     WEIGHT_SUPPORT_JF = false,
@@ -187,6 +190,8 @@ local CONFIG = {
     TRAINING_AREA_SEARCH = "",
     SELECTED_NPC_SPOT = "Bully",
     NPC_SEARCH = "",
+    AUTO_TWEEN_TRAINING_ON_JOIN = false,
+    AUTO_TWEEN_NPC_ON_JOIN = false,
     WINDOW_POSITION = nil,
 }
 local CONFIG_FILE = "RYU_Nearby_Config_" .. tostring(player.UserId) .. ".json"
@@ -201,10 +206,18 @@ local function fileExists(path)
     end
     return false
 end
+local CONFIG_CACHE_KEY = "RYU_NEARBY_CONFIG_CACHE_" .. tostring(player.UserId)
 local function loadConfig()
-    if type(readfile) ~= "function" or not fileExists(CONFIG_FILE) then return end
-    local okRead, raw = pcall(readfile, CONFIG_FILE)
-    if not okRead or type(raw) ~= "string" then return end
+    local raw = nil
+    if type(readfile) == "function" and fileExists(CONFIG_FILE) then
+        local okRead, diskRaw = pcall(readfile, CONFIG_FILE)
+        if okRead and type(diskRaw) == "string" and diskRaw ~= "" then raw = diskRaw end
+    end
+    if type(raw) ~= "string" then
+        local cached = genv[CONFIG_CACHE_KEY]
+        if type(cached) == "string" and cached ~= "" then raw = cached end
+    end
+    if type(raw) ~= "string" then return end
     local okDecode, data = pcall(function() return HttpService:JSONDecode(raw) end)
     if not okDecode or type(data) ~= "table" then return end
     if type(data.AUTO_HOP_ENABLED) == "boolean" then CONFIG.AUTO_HOP_ENABLED = data.AUTO_HOP_ENABLED end
@@ -218,9 +231,26 @@ local function loadConfig()
         and type(data.AUTO_EQUIP_TRAINING_TOOLS) == "boolean" then
         CONFIG.AUTO_EQUIP_TRAINING_TOOLS = data.AUTO_EQUIP_TRAINING_TOOLS
     end
+    local savedVersion = tonumber(data.CONFIG_VERSION) or 0
     for _, key in ipairs({"WEIGHT_SUPPORT_FS", "WEIGHT_SUPPORT_BT", "WEIGHT_SUPPORT_PSY", "WEIGHT_SUPPORT_MS", "WEIGHT_SUPPORT_JF"}) do
+        if type(data[key]) == "boolean" then
+            -- One-time migration: older configs had BT support OFF by default. v3 turns it
+            -- ON once so the requested auto-best BT chain flow works immediately; later OFF
+            -- choices are respected and persisted normally.
+            if key == "WEIGHT_SUPPORT_BT" and savedVersion < 3 then
+                CONFIG.WEIGHT_SUPPORT_BT = true
+            else
+                CONFIG[key] = data[key]
+            end
+        end
+    end
+    if type(data.BT_WEIGHT_AUTO) == "boolean" then CONFIG.BT_WEIGHT_AUTO = data.BT_WEIGHT_AUTO end
+    for _, key in ipairs({"AUTO_TWEEN_TRAINING_ON_JOIN", "AUTO_TWEEN_NPC_ON_JOIN"}) do
         if type(data[key]) == "boolean" then CONFIG[key] = data[key] end
     end
+    -- Only one saved destination may auto-start on join, to prevent two flight workers
+    -- from racing each other after the character spawns.
+    if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then CONFIG.AUTO_TWEEN_NPC_ON_JOIN = false end
     local fistLevel = tonumber(data.FIST_WEIGHT_NUMBER)
     local btLevel = tonumber(data.BT_WEIGHT_NUMBER)
     local legLevel = tonumber(data.LEG_WEIGHT_NUMBER)
@@ -245,9 +275,11 @@ local function loadConfig()
     if radius then CONFIG.AUTO_HOP_RADIUS = math.clamp(math.floor(radius + 0.5), 25, 5000) end
 end
 local function saveConfig()
-    if type(writefile) ~= "function" then return false end
     local okEncode, raw = pcall(function() return HttpService:JSONEncode(CONFIG) end)
     if not okEncode or type(raw) ~= "string" then return false end
+    -- Keep an executor-session backup even when filesystem APIs are unavailable.
+    genv[CONFIG_CACHE_KEY] = raw
+    if type(writefile) ~= "function" then return false end
     local okWrite = pcall(writefile, CONFIG_FILE, raw)
     if not okWrite then return false end
     if type(readfile) == "function" then
@@ -265,6 +297,7 @@ local function scheduleSaveConfig()
     end)
 end
 loadConfig()
+autoTweenJoinPending = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN == true or CONFIG.AUTO_TWEEN_NPC_ON_JOIN == true
 
 -- Build the familiar RYU Hub main window and single-page sidebar.
 local playerGui = player:WaitForChild("PlayerGui")
@@ -929,6 +962,112 @@ local WEIGHT_RULES = {
     MS = {EnabledKey = "WEIGHT_SUPPORT_MS", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight"},
     JF = {EnabledKey = "WEIGHT_SUPPORT_JF", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight"},
 }
+-- Area-specific SPTS Chain I-IV training requirements, verified against the current
+-- SPTS Dumbbells and Chains table. A chain can be equippable in Ice Bath but too heavy
+-- for a higher BT area; using a too-heavy chain in that area gives no BT gain.
+-- BTWeight_Request levels 1-4 map to Chain I-IV in the original RYU source.
+local BT_CHAIN_REQUIREMENTS_BY_AREA = {
+    ["100 BT"]   = {25e12, 60e15, 150e18, 399.9e21},
+    ["10K BT"]   = {66.25e12, 159e15, 397.5e18, 1.059e24},
+    ["100K BT"]  = {175.5e12, 421.3e15, 1.053e21, 2.808e24},
+    ["1M BT"]    = {465.2e12, 1.116e18, 2.791e21, 7.443e24},
+    ["10M BT"]   = {1.232e15, 2.958e18, 7.397e21, 19.72e24},
+    ["1B BT"]    = {3.267e15, 7.841e18, 19.60e21, 52.27e24},
+    ["100B BT"]  = {8.657e15, 20.77e18, 51.94e21, 138.5e24},
+    ["10T BT"]   = {22.94e15, 55.06e18, 137.6e21, 367e24},
+}
+local BT_SUFFIX_POWERS = {
+    [""] = 1, K = 1e3, M = 1e6, B = 1e9, T = 1e12, QA = 1e15,
+    QI = 1e18, SX = 1e21, SP = 1e24, OC = 1e27, NO = 1e30,
+    DC = 1e33, UD = 1e36, DD = 1e39,
+}
+local function parseBTStatValue(raw)
+    if type(raw) == "number" then return raw end
+    if type(raw) ~= "string" then return nil end
+    local cleaned = string.upper(string.gsub(raw, "<[^>]+>", ""))
+    cleaned = string.gsub(cleaned, "[%s_,]", "")
+    -- Some labels append the stat name after the value; remove a trailing BT marker
+    -- while preserving number suffixes such as T, Qa, Qi, Sx and Sp.
+    if string.sub(cleaned, -2) == "BT" then cleaned = string.sub(cleaned, 1, -3) end
+    -- Accept scientific notation too, in case the game UI stops using suffixes.
+    local scientificText = string.match(cleaned, "([+-]?%d*%.?%d+[Ee][+-]?%d+)")
+    if scientificText then
+        local scientificValue = tonumber(scientificText)
+        if scientificValue then return scientificValue end
+    end
+    local numberText, suffix = string.match(cleaned, "([+-]?%d*%.?%d+)([A-Z]*)")
+    local number = tonumber(numberText)
+    if not number then return nil end
+    suffix = suffix or ""
+    if suffix == "BT" then suffix = "" end
+    local multiplier = BT_SUFFIX_POWERS[suffix]
+    if multiplier == nil then return nil end
+    return number * multiplier
+end
+
+local function readPlayerBTStatValue()
+    local playerGui = player:FindFirstChild("PlayerGui")
+    if playerGui then
+        -- This is the exact GUI path used by the original RYU Hub stat reader.
+        local screenGui = playerGui:FindFirstChild("ScreenGui")
+        local menuFrame = screenGui and screenGui:FindFirstChild("MenuFrame")
+        local infoFrame = menuFrame and menuFrame:FindFirstChild("InfoFrame")
+        local btLabel = infoFrame and infoFrame:FindFirstChild("BTTxt")
+        if btLabel and btLabel:IsA("TextLabel") then
+            local value = parseBTStatValue(btLabel.Text)
+            if value ~= nil then return value end
+        end
+        -- Fallback: a visible stats label explicitly naming Body Toughness.
+        for _, descendant in ipairs(playerGui:GetDescendants()) do
+            if descendant:IsA("TextLabel") then
+                local plainText = string.lower(string.gsub(descendant.Text or "", "<[^>]+>", ""))
+                if string.find(plainText, "body toughness", 1, true) then
+                    local value = parseBTStatValue(descendant.Text)
+                    if value ~= nil then return value end
+                end
+            end
+        end
+    end
+
+    -- Fallback to player data containers used by the full source's stat reader.
+    for _, containerName in ipairs({"leaderstats", "Stats", "Data", "PlayerStats", "Values"}) do
+        local container = player:FindFirstChild(containerName)
+        if container then
+            for _, descendant in ipairs(container:GetDescendants()) do
+                local lowerName = string.lower(descendant.Name or "")
+                if lowerName == "bt" or lowerName == "bodytoughness" or string.find(lowerName, "bodytoughness", 1, true) then
+                    local rawValue = nil
+                    if descendant:IsA("NumberValue") or descendant:IsA("IntValue") or descendant:IsA("StringValue") then
+                        rawValue = descendant.Value
+                    elseif descendant:IsA("TextLabel") or descendant:IsA("TextBox") then
+                        rawValue = descendant.Text
+                    end
+                    local value = parseBTStatValue(rawValue)
+                    if value ~= nil then return value end
+                end
+            end
+        end
+    end
+
+    for _, attributeName in ipairs({"BT", "BodyToughness", "Body Toughness"}) do
+        local value = parseBTStatValue(player:GetAttribute(attributeName))
+        if value ~= nil then return value end
+    end
+    return nil
+end
+
+local function getBestBTWeightLevel(areaName)
+    local btValue = readPlayerBTStatValue()
+    if btValue == nil then return nil, nil, nil end
+    local requirements = BT_CHAIN_REQUIREMENTS_BY_AREA[areaName]
+    if type(requirements) ~= "table" then return nil, btValue, nil end
+    local bestLevel = 0
+    for index, requirement in ipairs(requirements) do
+        if btValue >= requirement then bestLevel = index else break end
+    end
+    return bestLevel, btValue, requirements[bestLevel > 0 and bestLevel or 1]
+end
+
 local appliedWeightState = {}
 local equipmentApplySerial = 0
 
@@ -1083,6 +1222,18 @@ local function equipBaseTrainingTool(category, character, movementSerial, equipm
     return true, "Verified slot 2 equipped " .. equipped.Name .. " (presence verified; source has no BT tool-name constant)."
 end
 
+local function equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, weightOk)
+    local group = area and area.Group
+    local rule = group and WEIGHT_RULES[group]
+    if rule and rule.Tool and CONFIG[rule.EnabledKey] == true and weightOk == true then
+        local weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
+        if weightTool and weightTool.Parent == character then
+            return true, "Verified " .. rule.Tool .. " remains equipped for " .. rule.Label .. " training."
+        end
+    end
+    return equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
+end
+
 local function applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
     if not area or not area.Group then return true, "No training weight applies to this destination." end
     local rule = WEIGHT_RULES[area.Group]
@@ -1096,6 +1247,33 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
     end
 
     local level = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
+    local autoLevelNote = ""
+    if area.Group == "BT" and CONFIG.BT_WEIGHT_AUTO == true then
+        local bestLevel, btValue, areaRequirement = getBestBTWeightLevel(area.Name)
+        if bestLevel == nil then
+            if btValue == nil then
+                return false, "Auto Best BT Weight could not read your current BT stat from the game's Menu/Stats UI. No guessed BTWeight_Request was sent. Turn AUTO off to choose a manual level."
+            end
+            return false, "Auto Best BT Weight has no verified chain threshold for the selected BT area " .. tostring(area.Name) .. ". No guessed request was sent."
+        end
+        if bestLevel < 1 then
+            -- Do not leave a previously held chain tool equipped if this character no
+            -- longer qualifies for Chain I in this specific BT area.
+            local staleWeightTool = findToolInCharacterOrBackpack(character, rule.Tool)
+            if staleWeightTool and staleWeightTool.Parent == character then
+                pcall(function() humanoid:UnequipTools() end)
+                task.wait(0.1)
+                if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                    return false, "BT chain cleanup cancelled because the character or movement changed."
+                end
+            end
+            return true, string.format("Auto Best BT Weight: %.3g BT is below Chain I's %.3g requirement for %s. No chain request was sent.", btValue, areaRequirement, area.Name)
+        end
+        level = math.clamp(bestLevel, 1, rule.Max)
+        CONFIG.BT_WEIGHT_NUMBER = level
+        autoLevelNote = string.format("Auto-selected highest area-eligible Chain %d for %s from %.3g BT (requirement %.3g). ", level, area.Name, btValue, areaRequirement)
+        scheduleSaveConfig()
+    end
     local weightTool = nil
     if rule.Tool then
         weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
@@ -1135,7 +1313,7 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
     if not okFire then return false, "Could not send " .. rule.Request .. ": " .. tostring(fireError) end
     appliedWeightState[area.Group] = {Character = character, Request = rule.Request, Level = level}
 
-    local note = rule.Label .. " " .. level .. " request sent (tool verified where applicable; server acceptance is not confirmed by this client)."
+    local note = autoLevelNote .. rule.Label .. " " .. level .. " request sent (tool verified where applicable; server acceptance is not confirmed by this client)."
     if area.Group == "PSY" then
         note = note .. " Note: the reference source has only a generic Leg Weight request; it does not document a PSY-specific weight bonus."
     end
@@ -1157,7 +1335,7 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     -- equip their weight-specific Tools. Then put the normal training Tool back in hand
     -- so the selected stat's verified training Tool is the final equipped Tool.
     local okWeight, weightMessage = applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
-    local okTool, toolMessage = equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
+    local okTool, toolMessage = equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, okWeight)
     if not okTool then
         return false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage)
     end
@@ -1918,6 +2096,7 @@ for index, area in ipairs(TRAINING_AREAS) do
         CONFIG.SELECTED_TRAINING_AREA = area.Name
         selectedAreaLabel.Text = "Selected: " .. area.Name .. "  •  " .. area.Group
         refreshAreaRows()
+        if refreshWeightRows then refreshWeightRows() end
         saveConfig()
     end)
     table.insert(areaRows, {Area = area, Button = rowButton})
@@ -1930,7 +2109,7 @@ end))
 refreshAreaFilterButtons()
 refreshAreaRows()
 
-local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 126), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 174), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(tweenControlsCard, 14)
 border(tweenControlsCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "MOVEMENT CONTROLS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
@@ -1959,6 +2138,19 @@ tweenSelectedButton.Activated:Connect(function()
 end)
 stopSelectedButton.Activated:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.") end
+end)
+
+local setAutoTweenTrainingOnJoin, setAutoTweenNpcOnJoin
+setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA ON JOIN", "Saves this selected area and starts one TWEEN when the script loads after you rejoin. Does not start farming.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
+    CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = value
+    if value then
+        CONFIG.AUTO_TWEEN_NPC_ON_JOIN = false
+        if setAutoTweenNpcOnJoin then setAutoTweenNpcOnJoin(false, true) end
+        pushLog("Auto Tween on Join: training area " .. selectedTrainingArea.Name .. ".")
+    else
+        pushLog("Auto Tween on Join for training areas: OFF.")
+    end
+    saveConfig()
 end)
 
 -- NPC destinations copied from Pasted text(4).txt CONFIG.NPC_FARM_SPOTS.
@@ -2036,7 +2228,7 @@ track(npcSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
 end))
 refreshNpcRows()
 
-local npcControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 126), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, npcsContent)
+local npcControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 174), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, npcsContent)
 round(npcControlsCard, 14)
 border(npcControlsCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "NPC MOVEMENT CONTROLS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, npcControlsCard)
@@ -2056,24 +2248,60 @@ npcStopButton.Activated:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.", false, npcTweenStatusLabel) end
 end)
 
+setAutoTweenNpcOnJoin = makeToggleRow(npcControlsCard, 122, "↻", "AUTO TWEEN SELECTED NPC ON JOIN", "Saves this NPC location and starts one TWEEN when the script loads after you rejoin. Does not start NPC farming.", CONFIG.AUTO_TWEEN_NPC_ON_JOIN, function(value)
+    CONFIG.AUTO_TWEEN_NPC_ON_JOIN = value
+    if value then
+        CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = false
+        if setAutoTweenTrainingOnJoin then setAutoTweenTrainingOnJoin(false, true) end
+        pushLog("Auto Tween on Join: NPC location " .. selectedNpcSpot.Name .. ".")
+    else
+        pushLog("Auto Tween on Join for NPCs: OFF.")
+    end
+    saveConfig()
+end)
+
 -- WEIGHTS page: separate per-training toggles; remote names, tool names and level limits
 -- are copied from the user's 12K-line RYU Hub source. No background farming loop is added.
 local weightInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, weightsContent)
 round(weightInfoCard, 14)
 border(weightInfoCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 8), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "PER-TRAINING WEIGHT SUPPORT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, weightInfoCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 48), BackgroundTransparency = 1, Text = "Turn a training's weight support ON, set its level, then press TWEEN in TRAINING AREAS. FS uses Fist Weight (1-7), BT uses BT Weight (1-4), and PSY/MS/JF can request the generic Leg Weight (1-9). The source does not document a PSY-specific weight bonus.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 48), BackgroundTransparency = 1, Text = "Turn a category ON, then use TWEEN in TRAINING AREAS. BT defaults to AUTO BEST: it reads your BT stat and selects the highest chain (1-4) eligible for that exact BT area; too-heavy chains give no gain. Switch AUTO off and use +/− for manual. FS uses Fist Weight (1-7); PSY/MS/JF use generic Leg Weight (1-9).", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightInfoCard)
 
 local weightRows = {}
 local weightsStatusLabel = nil
 local function getWeightRuleForRow(category)
     return WEIGHT_RULES[category]
 end
-local function refreshWeightRows()
+refreshWeightRows = function()
     for _, record in ipairs(weightRows) do
         local rule = getWeightRuleForRow(record.Category)
         local level = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
-        record.LevelLabel.Text = string.format("LEVEL %d / %d", level, rule.Max)
+        if record.Category == "BT" and CONFIG.BT_WEIGHT_AUTO == true then
+            local bestLevel = nil
+            if selectedTrainingArea and selectedTrainingArea.Group == "BT" then
+                bestLevel = getBestBTWeightLevel(selectedTrainingArea.Name)
+            end
+            if not selectedTrainingArea or selectedTrainingArea.Group ~= "BT" then
+                record.LevelLabel.Text = "AUTO • AREA"
+            elseif bestLevel == nil then
+                record.LevelLabel.Text = "AUTO • BT?"
+            elseif bestLevel < 1 then
+                record.LevelLabel.Text = "AUTO • LOCKED"
+            else
+                record.LevelLabel.Text = string.format("AUTO • %d / %d", bestLevel, rule.Max)
+            end
+            if record.AutoButton then
+                record.AutoButton.Text = "AUTO"
+                record.AutoButton.BackgroundColor3 = C.pillOn
+            end
+        else
+            record.LevelLabel.Text = string.format("LEVEL %d / %d", level, rule.Max)
+            if record.AutoButton then
+                record.AutoButton.Text = "MAN"
+                record.AutoButton.BackgroundColor3 = C.pillOff
+            end
+        end
         local enabled = CONFIG[rule.EnabledKey] == true
         record.ToggleButton.Text = enabled and "ON" or "OFF"
         record.ToggleButton.BackgroundColor3 = enabled and C.pillOn or C.pillOff
@@ -2097,7 +2325,7 @@ local function applyWeightToCurrentAreaIfReady(category)
         local ok, message
         if CONFIG[WEIGHT_RULES[category].EnabledKey] then
             local weightOk, weightMessage = applyWeightSupportForArea(selected, character)
-            local toolOk, toolMessage = equipBaseTrainingTool(category, character)
+            local toolOk, toolMessage = equipFinalTrainingToolForArea(selected, character, nil, nil, weightOk)
             ok = weightOk and toolOk
             message = tostring(toolMessage) .. " " .. tostring(weightMessage)
         else
@@ -2137,8 +2365,20 @@ local function makeWeightControlRow(order, category, symbol, title, description)
     round(plus, 6)
     local toggleButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -12, 0, 25), Size = UDim2.fromOffset(36, 22), BackgroundColor3 = C.pillOff, BorderSizePixel = 0, AutoButtonColor = false, Text = "OFF", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBlack}, row)
     round(toggleButton, 7)
+    local autoButton = nil
+    if category == "BT" then
+        autoButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -110, 0, 25), Size = UDim2.fromOffset(42, 22), BackgroundColor3 = CONFIG.BT_WEIGHT_AUTO and C.pillOn or C.pillOff, BorderSizePixel = 0, AutoButtonColor = false, Text = CONFIG.BT_WEIGHT_AUTO and "AUTO" or "MAN", TextColor3 = C.text, TextSize = 7, Font = Enum.Font.GothamBlack}, row)
+        round(autoButton, 7)
+        autoButton.Activated:Connect(function()
+            CONFIG.BT_WEIGHT_AUTO = not CONFIG.BT_WEIGHT_AUTO
+            saveConfig()
+            refreshWeightRows()
+            applyWeightToCurrentAreaIfReady("BT")
+        end)
+    end
 
     local function updateLevel(delta)
+        if category == "BT" then CONFIG.BT_WEIGHT_AUTO = false end
         local current = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
         CONFIG[rule.LevelKey] = math.clamp(current + delta, 1, rule.Max)
         saveConfig()
@@ -2153,11 +2393,11 @@ local function makeWeightControlRow(order, category, symbol, title, description)
         refreshWeightRows()
         applyWeightToCurrentAreaIfReady(category)
     end)
-    table.insert(weightRows, {Category = category, LevelLabel = levelLabel, ToggleButton = toggleButton})
+    table.insert(weightRows, {Category = category, LevelLabel = levelLabel, ToggleButton = toggleButton, AutoButton = autoButton})
 end
 
 makeWeightControlRow(2, "FS", "🏋", "FIST STRENGTH • FIST WEIGHT", "FistWeight_Request • level 1-7 • requires the Fist Training2 tool while active.")
-makeWeightControlRow(3, "BT", "⛓", "BODY TOUGHNESS • BT WEIGHT", "BTWeight_Request • level 1-4 • requires the BTWeight tool while active.")
+makeWeightControlRow(3, "BT", "⛓", "BODY TOUGHNESS • BT WEIGHT", "AUTO picks the highest chain your BT qualifies for in the selected area; area thresholds differ, and a chain that is too heavy gives no gain. Plus/minus sets a manual tier.")
 makeWeightControlRow(4, "PSY", "🧠", "PSYCHIC POWER • LEG WEIGHT", "EquipWeight_Request • level 1-9 • generic request only; no PSY-specific effect is documented in the source.")
 makeWeightControlRow(5, "MS", "🏃", "MOVEMENT SPEED • LEG WEIGHT", "EquipWeight_Request • level 1-9 • shares the Leg Weight level with PSY and JF.")
 makeWeightControlRow(6, "JF", "↟", "JUMP FORCE • LEG WEIGHT", "EquipWeight_Request • level 1-9 • shares the Leg Weight level with PSY and MS.")
@@ -2258,7 +2498,7 @@ local function hopFailed(reason, serial)
     if CONFIG.AUTO_REJOIN and requestRejoin then task.delay(2, function() requestRejoin("nearby hop failed") end) end
 end
 local function doHop(reason)
-    if not isCurrent() or ManualTweenState.Active or Hop.Busy or (os.clock() - Hop.LastAt) < 20 then return false end
+    if not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or Hop.Busy or (os.clock() - Hop.LastAt) < 20 then return false end
     Hop.Busy = true
     Hop.Serial += 1
     local serial, originJob = Hop.Serial, tostring(game.JobId or "")
@@ -2581,13 +2821,63 @@ local function restorePreviousPosition(targetPosition)
     ReturnState.Restoring = false
 end
 
-if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION then
+local hasSavedAutoTweenTarget = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or CONFIG.AUTO_TWEEN_NPC_ON_JOIN
+autoTweenJoinPending = hasSavedAutoTweenTarget == true
+if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION and not hasSavedAutoTweenTarget then
     task.spawn(function()
         restorePreviousPosition(pendingReturnPosition)
     end)
 else
     ReturnState.Restoring = false
+    if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION and hasSavedAutoTweenTarget then
+        pushLog("Saved Auto Tween target takes priority over previous-position return on this join.")
+    end
 end
+
+local function startSavedAutoTweenOnJoin()
+    if not autoTweenJoinPending then return end
+    task.spawn(function()
+        -- Give the game world, character, hotbar tools and collision geometry time to load.
+        -- Re-read the selected mode after the delay so a changed ON/OFF choice is respected.
+        task.wait(2.5)
+        local mode = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and "TRAINING" or (CONFIG.AUTO_TWEEN_NPC_ON_JOIN and "NPC" or nil)
+        if not mode then autoTweenJoinPending = false return end
+        local deadline = os.clock() + 40
+        local character, humanoid, root
+        repeat
+            if not isCurrent() or not gui.Parent then return end
+            character = player.Character
+            humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            root = getRoot(character)
+            if character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then break end
+            task.wait(0.25)
+        until os.clock() >= deadline
+
+        if not (character and humanoid and humanoid.Health > 0 and root) then
+            autoTweenJoinPending = false
+            pushLog("Auto Tween on Join skipped: character did not become ready.")
+            return
+        end
+        if ReturnState.Restoring or ReturnState.Tween then
+            autoTweenJoinPending = false
+            pushLog("Auto Tween on Join skipped: another return movement is still active.")
+            return
+        end
+        local started = false
+        if mode == "TRAINING" and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and selectedTrainingArea then
+            autoTweenJoinPending = false -- the active movement guard takes over from here
+            pushLog("Auto Tween on Join starting: " .. selectedTrainingArea.Name .. ".")
+            started = startSelectedAreaTween(selectedTrainingArea, tweenStatusLabel) == true
+        elseif mode == "NPC" and CONFIG.AUTO_TWEEN_NPC_ON_JOIN and selectedNpcSpot then
+            local destination = selectedNpcSpot.Position + NPC_SPOT_OFFSET
+            autoTweenJoinPending = false -- the active movement guard takes over from here
+            pushLog("Auto Tween on Join starting: NPC " .. selectedNpcSpot.Name .. ".")
+            started = startSelectedAreaTween({Name = selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel) == true
+        end
+        if not started then autoTweenJoinPending = false end
+    end)
+end
+startSavedAutoTweenOnJoin()
 
 -- Small status updates and nearby-triggered Auto Hop.
 task.spawn(function()
@@ -2596,7 +2886,7 @@ task.spawn(function()
         if other and distance then
             nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
             nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
-            if CONFIG.AUTO_HOP_ENABLED and not ManualTweenState.Active and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
+            if CONFIG.AUTO_HOP_ENABLED and not autoTweenJoinPending and not ManualTweenState.Active and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
                 doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
             end
         else
@@ -2752,6 +3042,9 @@ track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed or not isCurrent() or UserInputService:GetFocusedTextBox() then return end
     if input.KeyCode == Enum.KeyCode.RightControl then
         if isMinimized then showMainWindow() else hideMainWindow() end
+    elseif input.KeyCode == Enum.KeyCode.T and setAutoInvisible then
+        -- Preserve the original T-key convenience toggle as well as the visible UI switch.
+        setAutoInvisible(not CONFIG.AUTO_INVISIBLE, false)
     end
 end))
 closeButton.Activated:Connect(function()
@@ -2789,5 +3082,5 @@ task.spawn(function()
         if isCurrent() and gui.Parent then saveConfig() end
     end
 end)
-pushLog("Ready • settings, selected training area, category filter, NPC choice, page and window position auto-save")
+pushLog("Ready • settings and selected destinations auto-save. Auto Tween on Join is separately switchable for Training or NPCs.")
 print("[RYU Nearby] Loaded. RightControl hides/shows the UI; use the persistent RYU reopen button if minimized.")
