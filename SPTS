@@ -27,11 +27,14 @@ local statusLog, Invis, startInvisibleWorker
 local startSelectedAreaTween, stopSelectedAreaTween
 local tweenStatusLabel, npcTweenStatusLabel, npcModeLabel, activeMovementStatusLabel
 local Hop, Rejoin
-local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil}
+local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, Auto = false}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
 local naturalFlightMode = true
 local selectedTrainingArea = nil
 local autoTweenJoinPending = false -- blocks Auto Hop until the saved one-shot destination starts or is skipped
+local autoTweenRequestSerial = 0
+local requestAutoTweenTrainingArea = nil
+local AREA_ARRIVAL_RADIUS = 18 -- shared by already-there detection and final arrival verification
 local refreshWeightRows = nil -- assigned after the WEIGHTS page is built
 
 -- Single-instance cleanup: stop any movement/held flight key from the previous run first.
@@ -1363,7 +1366,8 @@ local function removeWeightToolForCategory(category, character)
     return true, rule.Label .. " tool put away."
 end
 
--- One-shot Auto Tween: moves only to the selected training coordinate; it never starts a farm.
+-- Training Auto Tween: the persistent switch starts travel immediately, retargets when the
+-- selected area changes, and resumes the saved area after rejoin. It never starts a farm.
 -- Direct routes are preferred; blocked routes are planned around collidable map geometry.
 stopSelectedAreaTween = function(message, quiet, requestedStatusLabel)
     ManualTweenState.Serial += 1
@@ -1374,6 +1378,7 @@ stopSelectedAreaTween = function(message, quiet, requestedStatusLabel)
     ManualTweenState.Planning = false
     ManualTweenState.Mode = nil
     ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+    ManualTweenState.TargetName, ManualTweenState.TargetPosition, ManualTweenState.Auto = nil, nil, false
     if activeTween then pcall(function() activeTween:Cancel() end) end
     releaseNaturalFlightControls(true)
     local label = activeMovementStatusLabel or requestedStatusLabel or tweenStatusLabel
@@ -1388,7 +1393,7 @@ genv.RYU_NEARBY_STOP_MOVEMENT = function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a new script instance started.", true) end
 end
 
-startSelectedAreaTween = function(area, requestedStatusLabel)
+startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted)
     local statusTarget = requestedStatusLabel or tweenStatusLabel
     if not statusTarget or not statusTarget.Parent then return false end
     if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then
@@ -1407,8 +1412,15 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
         return false
     end
     if ManualTweenState.Active or ManualTweenState.Planning then
-        statusTarget.Text = "Movement is already active. Press STOP before starting another destination."
-        statusTarget.TextColor3 = C.accent
+        if ManualTweenState.TargetName == area.Name and ManualTweenState.TargetPosition
+            and (ManualTweenState.TargetPosition - area.Position).Magnitude <= 0.1 then
+            if autoStarted == true then ManualTweenState.Auto = true end
+            statusTarget.Text = "Already moving toward " .. area.Name .. ". No duplicate flight started."
+            statusTarget.TextColor3 = C.accent
+        else
+            statusTarget.Text = "Movement is already active. Press STOP before starting another destination."
+            statusTarget.TextColor3 = C.accent
+        end
         return true
     end
 
@@ -1424,8 +1436,8 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     local origin = root.Position
     local destination = area.Position
     local distance = (destination - origin).Magnitude
-    if distance <= 8 then
-        statusTarget.Text = "Already at or very near " .. area.Name .. ". Verifying training equipment..."
+    if distance <= AREA_ARRIVAL_RADIUS then
+        statusTarget.Text = string.format("Already inside %s arrival radius (%.1f studs). Skipping flight and verifying equipment...", area.Name, distance)
         statusTarget.TextColor3 = C.accent
         activeMovementStatusLabel = nil
         task.spawn(function()
@@ -1457,7 +1469,10 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
     activeMovementStatusLabel = statusTarget
     statusTarget.Text = "TWEEN STARTED • preparing flight to " .. area.Name .. "..."
     statusTarget.TextColor3 = C.accent
-    pushLog("TWEEN pressed once: flight request started for " .. area.Name .. ".")
+    ManualTweenState.TargetName = area.Name
+    ManualTweenState.TargetPosition = destination
+    ManualTweenState.Auto = autoStarted == true
+    pushLog((autoStarted == true and "Auto Tween started immediately for " or "TWEEN pressed once: flight request started for ") .. area.Name .. ".")
 
     task.spawn(function()
         local okRun, runError = xpcall(function()
@@ -1671,10 +1686,11 @@ startSelectedAreaTween = function(area, requestedStatusLabel)
             ManualTweenState.Mode = nil
             ManualTweenState.Tween = nil
             ManualTweenState.Character, ManualTweenState.Humanoid, ManualTweenState.Root = nil, nil, nil
+            ManualTweenState.TargetName, ManualTweenState.TargetPosition, ManualTweenState.Auto = nil, nil, false
             if okRun and isCurrent() then
                 local finalRoot = getRoot(player.Character)
                 local finalDistance = finalRoot and (finalRoot.Position - destination).Magnitude or math.huge
-                if finalDistance <= 18 then
+                if finalDistance <= AREA_ARRIVAL_RADIUS then
                     local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
                     statusTarget.Text = "ARRIVED • " .. area.Name .. " • " .. equipMessage
                     statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
@@ -2037,7 +2053,7 @@ local tweenInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 
 round(tweenInfoCard, 14)
 border(tweenInfoCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "MANUAL TRAINING AREA MOVEMENT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, tweenInfoCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Filter by stat, select the destination, then press TWEEN. After arrival is verified, the matching training tool is equipped and checked; optional WEIGHTS support is then applied. No farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select a destination and press TWEEN, or turn AUTO TWEEN ON to go there immediately and retarget whenever you select another area. Position and training equipment are verified for every stat category; no farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
 
 local areaSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 334), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(areaSelectCard, 14)
@@ -2098,6 +2114,9 @@ for index, area in ipairs(TRAINING_AREAS) do
         refreshAreaRows()
         if refreshWeightRows then refreshWeightRows() end
         saveConfig()
+        -- With Auto Tween ON, selecting a different destination immediately retargets
+        -- to that area. The same generic movement/equipment verifier handles BT/FS/PSY/MS/JF.
+        if requestAutoTweenTrainingArea then requestAutoTweenTrainingArea(area, "selection changed") end
     end)
     table.insert(areaRows, {Area = area, Button = rowButton})
 end
@@ -2119,7 +2138,7 @@ local stopSelectedButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0), 
 round(stopSelectedButton, 9)
 local naturalFlightToggleButton = make("TextButton", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 22), BackgroundColor3 = C.pillOn, BorderSizePixel = 0, AutoButtonColor = false, Text = "NATURAL FLIGHT: ON  •  DOUBLE SPACE + W", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold}, tweenControlsCard)
 round(naturalFlightToggleButton, 7)
-tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Press TWEEN once to start flight; STOP cancels.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
+tweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 96), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "Ready. Press TWEEN once, or enable AUTO TWEEN to travel to your selected area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, tweenControlsCard)
 naturalFlightMode = true
 naturalFlightToggleButton.Text = "NATURAL FLIGHT: ON  •  DOUBLE SPACE + W"
 naturalFlightToggleButton.BackgroundColor3 = C.pillOn
@@ -2141,16 +2160,60 @@ stopSelectedButton.Activated:Connect(function()
 end)
 
 local setAutoTweenTrainingOnJoin, setAutoTweenNpcOnJoin
-setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA ON JOIN", "Saves this selected area and starts one TWEEN when the script loads after you rejoin. Does not start farming.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
+requestAutoTweenTrainingArea = function(area, reason)
+    if not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or not area or typeof(area.Position) ~= "Vector3" then return end
+    autoTweenRequestSerial += 1
+    local requestId = autoTweenRequestSerial
+    task.spawn(function()
+        task.wait(0.08)
+        if not isCurrent() or not gui.Parent or requestId ~= autoTweenRequestSerial
+            or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or selectedTrainingArea ~= area then
+            return
+        end
+
+        if ManualTweenState.Active or ManualTweenState.Planning then
+            if ManualTweenState.TargetName == area.Name and ManualTweenState.TargetPosition
+                and (ManualTweenState.TargetPosition - area.Position).Magnitude <= 0.1 then
+                ManualTweenState.Auto = true
+                tweenStatusLabel.Text = "Auto Tween is already travelling to " .. area.Name .. "."
+                tweenStatusLabel.TextColor3 = C.accent
+                return
+            end
+            stopSelectedAreaTween("Auto Tween retargeting to " .. area.Name .. ".", true)
+            task.wait(0.12)
+        end
+
+        if requestId ~= autoTweenRequestSerial or not isCurrent() or not gui.Parent
+            or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or selectedTrainingArea ~= area then
+            return
+        end
+        autoTweenJoinPending = false -- this is an in-session request, not a pending join request
+        local started = startSelectedAreaTween(area, tweenStatusLabel, true)
+        if started then
+            pushLog("Auto Tween " .. (reason or "enabled") .. ": " .. area.Name .. ".")
+        else
+            pushLog("Auto Tween could not start for " .. area.Name .. "; check the movement status for the reason.")
+        end
+    end)
+end
+
+setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA", "ON: TWEEN there now, retarget when you select another area, and repeat after rejoin. OFF disables automatic travel.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
     CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = value
     if value then
         CONFIG.AUTO_TWEEN_NPC_ON_JOIN = false
         if setAutoTweenNpcOnJoin then setAutoTweenNpcOnJoin(false, true) end
-        pushLog("Auto Tween on Join: training area " .. selectedTrainingArea.Name .. ".")
+        autoTweenJoinPending = false
+        pushLog("Auto Tween ON: moving to selected training area " .. selectedTrainingArea.Name .. " now.")
+        saveConfig() -- persist the destination + ON state before movement begins
+        if requestAutoTweenTrainingArea then requestAutoTweenTrainingArea(selectedTrainingArea, "enabled") end
     else
-        pushLog("Auto Tween on Join for training areas: OFF.")
+        autoTweenRequestSerial += 1 -- invalidate any queued retarget request
+        if ManualTweenState.Auto then
+            stopSelectedAreaTween("Auto Tween turned OFF by user.")
+        end
+        pushLog("Auto Tween for training areas: OFF.")
+        saveConfig()
     end
-    saveConfig()
 end)
 
 -- NPC destinations copied from Pasted text(4).txt CONFIG.NPC_FARM_SPOTS.
@@ -2867,12 +2930,12 @@ local function startSavedAutoTweenOnJoin()
         if mode == "TRAINING" and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and selectedTrainingArea then
             autoTweenJoinPending = false -- the active movement guard takes over from here
             pushLog("Auto Tween on Join starting: " .. selectedTrainingArea.Name .. ".")
-            started = startSelectedAreaTween(selectedTrainingArea, tweenStatusLabel) == true
+            started = startSelectedAreaTween(selectedTrainingArea, tweenStatusLabel, true) == true
         elseif mode == "NPC" and CONFIG.AUTO_TWEEN_NPC_ON_JOIN and selectedNpcSpot then
             local destination = selectedNpcSpot.Position + NPC_SPOT_OFFSET
             autoTweenJoinPending = false -- the active movement guard takes over from here
             pushLog("Auto Tween on Join starting: NPC " .. selectedNpcSpot.Name .. ".")
-            started = startSelectedAreaTween({Name = selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel) == true
+            started = startSelectedAreaTween({Name = selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel, true) == true
         end
         if not started then autoTweenJoinPending = false end
     end)
@@ -3082,5 +3145,5 @@ task.spawn(function()
         if isCurrent() and gui.Parent then saveConfig() end
     end
 end)
-pushLog("Ready • settings and selected destinations auto-save. Auto Tween on Join is separately switchable for Training or NPCs.")
+pushLog("Ready • settings and destinations auto-save. Training Auto Tween starts immediately when enabled and resumes on rejoin; NPC Auto Tween remains a separate join option.")
 print("[RYU Nearby] Loaded. RightControl hides/shows the UI; use the persistent RYU reopen button if minimized.")
