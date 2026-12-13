@@ -2193,23 +2193,42 @@ local function isFriend(other)
     return true
 end
 local function findNearestPlayer()
-    local myPosition = getLivingPosition(player.Character)
-    if not myPosition then return nil, nil end
+    -- Only measure live, fully replicated character roots. This avoids stale/dead
+    -- character positions being treated as a player entering the detection sphere.
+    local myCharacter = player.Character
+    local myHumanoid = myCharacter and myCharacter:FindFirstChildOfClass("Humanoid")
+    local myRoot = myCharacter and getRoot(myCharacter)
+    if not (myCharacter and myCharacter:IsDescendantOf(workspace)
+        and myHumanoid and myHumanoid.Health > 0
+        and myRoot and myRoot:IsA("BasePart") and myRoot:IsDescendantOf(workspace)) then
+        return nil, nil
+    end
+
+    local myPosition = myRoot.Position
     local radius = math.clamp(tonumber(CONFIG.AUTO_HOP_RADIUS) or 120, 25, 5000)
     local radiusSquared = radius * radius
     local nearest, nearestDistance = nil, math.huge
+
     for _, other in ipairs(Players:GetPlayers()) do
         if other ~= player then
-            local position = getLivingPosition(other.Character)
-            if position then
-                local offset = position - myPosition
+            local character = other.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local root = character and getRoot(character)
+            if character and character:IsDescendantOf(workspace)
+                and humanoid and humanoid.Health > 0
+                and root and root:IsA("BasePart") and root:IsDescendantOf(workspace) then
+                -- Full 3D distance: the radius preview is spherical, not a flat XZ circle.
+                local offset = root.Position - myPosition
                 local distanceSquared = offset:Dot(offset)
-                if distanceSquared <= radiusSquared and not isFriend(other) and distanceSquared < nearestDistance then
+                -- Only query the friend relationship for players actually inside the radius.
+                if distanceSquared <= radiusSquared and distanceSquared < nearestDistance
+                    and not isFriend(other) then
                     nearest, nearestDistance = other, distanceSquared
                 end
             end
         end
     end
+
     if nearest then return nearest, math.sqrt(nearestDistance) end
     return nil, nil
 end
@@ -2439,7 +2458,7 @@ local setIgnoreFriends = makeToggleRow(nearbyCard, 30, "F", "Ignore Friends", "F
     CONFIG.AUTO_HOP_IGNORE_FRIENDS = value
     saveConfig()
 end)
-local setAutoHop = makeToggleRow(nearbyCard, 80, "H", "Auto Hop Nearby Players", "Switches to another public server when a non-friend enters your radius. 20-second cooldown.", CONFIG.AUTO_HOP_ENABLED, function(value)
+local setAutoHop = makeToggleRow(nearbyCard, 80, "H", "Auto Hop Nearby Players", "Switches to another public server when a non-friend enters your radius. 10-second cooldown.", CONFIG.AUTO_HOP_ENABLED, function(value)
     CONFIG.AUTO_HOP_ENABLED = value
     saveConfig()
 end)
@@ -3030,7 +3049,7 @@ if LT.refreshDashboard then LT.refreshDashboard() end
 if player.Character then queuePreview(player.Character) end
 
 -- Public-server selection and nearby-triggered hop. HTTP failures safely fall back to Roblox matchmaking.
-Hop = {Busy = false, LastAt = 0, Serial = 0, Recent = {}}
+Hop = {Busy = false, LastAt = 0, Serial = 0, Recent = {}, Cooldown = 10}
 end -- WEIGHTS page scope
 
 do -- server hop, rejoin, invisibility and saved-position worker scope
@@ -3099,12 +3118,12 @@ local function hopFailed(reason, serial)
     if not Hop.Busy or (serial and serial ~= Hop.Serial) then return end
     autoExecQueued = false
     Hop.Busy = false
-    Hop.LastAt = os.clock() - 10
+    -- Keep the original attempt time so failed attempts also respect the full cooldown.
     pushLog("Server hop failed: " .. tostring(reason))
     if CONFIG.AUTO_REJOIN and requestRejoin then task.delay(2, function() requestRejoin("nearby hop failed") end) end
 end
 local function doHop(reason)
-    if not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or Hop.Busy or (os.clock() - Hop.LastAt) < 20 then return false end
+    if not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or Hop.Busy or (os.clock() - Hop.LastAt) < (Hop.Cooldown or 10) then return false end
     Hop.Busy = true
     Hop.Serial += 1
     local serial, originJob = Hop.Serial, tostring(game.JobId or "")
@@ -3487,34 +3506,47 @@ startSavedAutoTweenOnJoin()
 LT.doHop = doHop
 end -- server hop, rejoin, invisibility and saved-position worker scope
 
--- Small status updates and nearby-triggered Auto Hop.
+-- Nearby detection is scanned 10 times per second so players entering the radius
+-- are noticed promptly. UI labels remain on a 0.5-second refresh to avoid needless redraws.
+LT.nearbyDetection = {NextUiUpdate = 0}
 task.spawn(function()
     while isCurrent() and gui.Parent do
         local other, distance = findNearestPlayer()
-        if other and distance then
-            nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
-            nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
-            LT.dashboardState.Nearby = string.format("%s at %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
-            if CONFIG.AUTO_HOP_ENABLED and not autoTweenJoinPending and not ManualTweenState.Active and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
-                LT.doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
+
+        -- Trigger from the live scan, not from the slower UI refresh timer.
+        if other and distance and CONFIG.AUTO_HOP_ENABLED
+            and not autoTweenJoinPending and not ManualTweenState.Active
+            and not ReturnState.Restoring and not Hop.Busy
+            and (os.clock() - Hop.LastAt) >= (Hop.Cooldown or 10) then
+            LT.doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
+        end
+
+        local now = os.clock()
+        if now >= (LT.nearbyDetection.NextUiUpdate or 0) then
+            if other and distance then
+                nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
+                nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
+                LT.dashboardState.Nearby = string.format("%s at %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
+            else
+                nearbyStatus.Text = "Nearby: no non-friend player inside the radius"
+                nearbyStatus.TextColor3 = C.text
+                LT.dashboardState.Nearby = "No non-friend inside radius"
             end
-        else
-            nearbyStatus.Text = "Nearby: no non-friend player inside the radius"
-            nearbyStatus.TextColor3 = C.text
-            LT.dashboardState.Nearby = "No non-friend inside radius"
+            if Invis.On then
+                invisStatus.Text = "Invisibility: " .. (Invis.Invisible and "ACTIVE" or "requesting game skill")
+                invisStatus.TextColor3 = Invis.Invisible and Color3.fromRGB(120, 220, 155) or C.sub
+                LT.dashboardState.Invisibility = Invis.Invisible and "ACTIVE" or "Requesting game skill"
+            else
+                invisStatus.Text = "Invisibility: OFF"
+                invisStatus.TextColor3 = C.sub
+                LT.dashboardState.Invisibility = "OFF"
+            end
+            updatePreview()
+            if LT.refreshDashboard then LT.refreshDashboard() end
+            LT.nearbyDetection.NextUiUpdate = now + 0.5
         end
-        if Invis.On then
-            invisStatus.Text = "Invisibility: " .. (Invis.Invisible and "ACTIVE" or "requesting game skill")
-            invisStatus.TextColor3 = Invis.Invisible and Color3.fromRGB(120, 220, 155) or C.sub
-            LT.dashboardState.Invisibility = Invis.Invisible and "ACTIVE" or "Requesting game skill"
-        else
-            invisStatus.Text = "Invisibility: OFF"
-            invisStatus.TextColor3 = C.sub
-            LT.dashboardState.Invisibility = "OFF"
-        end
-        updatePreview()
-        if LT.refreshDashboard then LT.refreshDashboard() end
-        task.wait(0.5)
+
+        task.wait(0.1)
     end
 end)
 
