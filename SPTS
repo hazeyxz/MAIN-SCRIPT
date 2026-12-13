@@ -41,6 +41,8 @@ local LT = {
     },
     equipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."},
     autoTweenNpcRequestSerial = 0,
+    -- One monitor enforces the selected training destination while Training Auto TWEEN is ON.
+    trainingAreaGuard = {Paused = false, OutsideSince = nil, LastAttemptAt = nil, LastTargetName = nil, TransferPending = false, EquipmentBusySerial = 0, Running = false},
 }
 local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, TargetType = nil, AutoTargetType = nil, Auto = false, NoclipOriginal = nil, NoclipUntil = nil, NoclipAddedConnection = nil}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
@@ -1509,6 +1511,22 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
 end
 
 local function equipTrainingToolsAfterArrival(area, character, movementSerial)
+    local guard = LT.trainingAreaGuard
+    local equipmentGuardToken = nil
+    -- Prevent the stay-at-area monitor from starting a new flight while hotbar/weight
+    -- verification is still applying. Token ownership protects overlapping checks;
+    -- if an unexpected error occurs, the 15-second lease expires automatically.
+    if guard and area and area.Group then
+        guard.EquipmentBusySerial = (guard.EquipmentBusySerial or 0) + 1
+        equipmentGuardToken = guard.EquipmentBusySerial
+        guard.EquipmentBusyUntil = os.clock() + 15
+    end
+    local function finishEquipment(ok, message)
+        if guard and equipmentGuardToken and guard.EquipmentBusySerial == equipmentGuardToken then
+            guard.EquipmentBusyUntil = nil
+        end
+        return ok, message
+    end
     if not area or not area.Group then
         LT.setEquipmentDashboard("NPC", area and area.Name or "NPC destination", "NOT APPLICABLE", "No training tool required", "No training weight applied", "NPC movement only. No training tool/weight is applied for NPC locations.", C.sub)
         return true, "NPC destination: no training tool or weight applied."
@@ -1516,12 +1534,12 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
     local group = area.Group
     if group ~= "FS" and group ~= "BT" and group ~= "PSY" and group ~= "MS" and group ~= "JF" then
-        return true, "No training equipment mapping for " .. tostring(group) .. "."
+        return finishEquipment(true, "No training equipment mapping for " .. tostring(group) .. ".")
     end
     equipmentApplySerial += 1
     local equipmentSerial = equipmentApplySerial
     if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
-        return false, "Equipment check cancelled because the character or movement changed."
+        return finishEquipment(false, "Equipment check cancelled because the character or movement changed.")
     end
     -- Apply optional weight support first because FS/BT weight requests may temporarily
     -- equip their weight-specific Tools. Then put the normal training Tool back in hand
@@ -1532,10 +1550,10 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     local okFinal = okTool and okWeight
     LT.setEquipmentDashboard(area.Group, area.Name, okFinal and "LOCAL CHECK PASSED" or "CHECK FAILED", toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
     if not okTool then
-        return false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage)
+        return finishEquipment(false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage))
     end
-    if not okWeight then return false, toolMessage .. " Weight: " .. weightMessage end
-    return true, combined
+    if not okWeight then return finishEquipment(false, toolMessage .. " Weight: " .. weightMessage) end
+    return finishEquipment(true, combined)
 end
 
 local function removeWeightToolForCategory(category, character)
@@ -1743,6 +1761,11 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
     ManualTweenState.TargetType = destinationType
     ManualTweenState.AutoTargetType = autoStarted == true and destinationType or nil
     ManualTweenState.Auto = autoStarted == true
+    if autoStarted == true and LT.trainingAreaGuard then
+        LT.trainingAreaGuard.LastAttemptAt = os.clock()
+        LT.trainingAreaGuard.LastTargetName = area.Name
+        LT.trainingAreaGuard.OutsideSince = nil
+    end
     LT.dashboardState.Movement = "Planning"
     LT.dashboardState.Target = area.Name
     LT.dashboardState.Distance = string.format("%.0f studs", distance)
@@ -2552,7 +2575,7 @@ local tweenInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 
 round(tweenInfoCard, 14)
 border(tweenInfoCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "MANUAL TRAINING AREA MOVEMENT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, tweenInfoCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select a destination and press TWEEN, or turn AUTO TWEEN ON to go there immediately and retarget whenever you select another area. Position and training equipment are verified for every stat category; no farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 28), Size = UDim2.new(1, -26, 0, 25), BackgroundTransparency = 1, Text = "Select a destination and press TWEEN, or turn AUTO TWEEN ON to travel there, retarget on selection changes, and return if you drift away. Uses Natural Flight only; no farming is started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, tweenInfoCard)
 
 local areaSelectCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 334), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(areaSelectCard, 14)
@@ -2609,6 +2632,12 @@ for index, area in ipairs(TRAINING_AREAS) do
     rowButton.Activated:Connect(function()
         selectedTrainingArea = area
         CONFIG.SELECTED_TRAINING_AREA = area.Name
+        if LT.trainingAreaGuard then
+            LT.trainingAreaGuard.OutsideSince = nil
+            LT.trainingAreaGuard.LastTargetName = area.Name
+            LT.trainingAreaGuard.LastAttemptAt = nil
+            if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then LT.trainingAreaGuard.Paused = false end
+        end
         selectedAreaLabel.Text = "Selected: " .. area.Name .. "  •  " .. area.Group
         refreshAreaRows()
         if refreshWeightRows then refreshWeightRows() end
@@ -2652,10 +2681,23 @@ naturalFlightToggleButton.Activated:Connect(function()
     end
 end)
 tweenSelectedButton.Activated:Connect(function()
+    if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and LT.trainingAreaGuard then
+        LT.trainingAreaGuard.Paused = false
+        LT.trainingAreaGuard.OutsideSince = nil
+        LT.trainingAreaGuard.LastAttemptAt = nil
+    end
     if startSelectedAreaTween then startSelectedAreaTween(selectedTrainingArea) end
 end)
 stopSelectedButton.Activated:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.") end
+    -- STOP is an explicit request not to auto-return. The toggle remains ON but its
+    -- stay-at-area monitor pauses until the user re-enables it or selects another area.
+    if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and LT.trainingAreaGuard then
+        LT.trainingAreaGuard.Paused = true
+        LT.trainingAreaGuard.OutsideSince = nil
+        tweenStatusLabel.Text = "STOPPED • Auto-return paused. Press TWEEN, change area, or toggle OFF/ON to resume."
+        tweenStatusLabel.TextColor3 = C.sub
+    end
 end)
 
 local setAutoTweenTrainingOnJoin, setAutoTweenNpcOnJoin
@@ -2696,9 +2738,13 @@ requestAutoTweenTrainingArea = function(area, reason)
     end)
 end
 
-setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA", "ON: TWEEN there now, retarget when you select another area, and repeat after rejoin. OFF disables automatic travel.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
+setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA", "ON: TWEEN there now, return if you drift away, retarget when you select another area, and resume after rejoin. STOP pauses auto-return; OFF disables it.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
     CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = value
     if value then
+        LT.trainingAreaGuard.Paused = false
+        LT.trainingAreaGuard.OutsideSince = nil
+        LT.trainingAreaGuard.LastTargetName = selectedTrainingArea and selectedTrainingArea.Name or nil
+        LT.trainingAreaGuard.LastAttemptAt = nil
         CONFIG.AUTO_TWEEN_NPC_ON_JOIN = false
         LT.autoTweenNpcRequestSerial += 1
         if ManualTweenState.Auto and ManualTweenState.AutoTargetType == "NPC" then
@@ -2710,6 +2756,8 @@ setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO 
         saveConfig() -- persist the destination + ON state before movement begins
         if requestAutoTweenTrainingArea then requestAutoTweenTrainingArea(selectedTrainingArea, "enabled") end
     else
+        LT.trainingAreaGuard.Paused = false
+        LT.trainingAreaGuard.OutsideSince = nil
         autoTweenRequestSerial += 1 -- invalidate any queued retarget request
         if ManualTweenState.Auto then
             stopSelectedAreaTween("Auto Tween turned OFF by user.")
@@ -3231,6 +3279,7 @@ end
 track(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, message, failedPlaceId)
     if not isCurrent() or failedPlayer ~= player then return end
     -- A rejected/failed transfer must release the latch so the next attempt can queue again.
+    if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
     autoExecQueued = false
     if Hop.Busy then
         hopFailed("teleport init failed: " .. tostring(message or result), Hop.Serial)
@@ -3245,12 +3294,14 @@ end))
 track(player.OnTeleport:Connect(function(state, placeId)
     if not isCurrent() then return end
     if state == Enum.TeleportState.Started or state == Enum.TeleportState.RequestedFromServer then
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = true end
         if ManualTweenState.Active and stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a server transfer started.", true) end
         -- Covers transfers initiated outside this script as well as Auto Hop / Auto Rejoin.
         queueAutoExecute("teleport starting")
         return
     end
     if state ~= Enum.TeleportState.Failed then return end
+    if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
     autoExecQueued = false
     if Hop.Busy then
         hopFailed("teleport state failed", Hop.Serial)
@@ -3519,6 +3570,75 @@ local function startSavedAutoTweenOnJoin()
     end)
 end
 startSavedAutoTweenOnJoin()
+
+-- Stay-at-selected-area guard. This is deliberately separate from the flight worker:
+-- it never moves the character itself and only asks the existing Natural Flight TWEEN
+-- routine to return after the character remains outside a small safety margin.
+if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
+    LT.trainingAreaGuard.Running = true
+    task.spawn(function()
+        local guard = LT.trainingAreaGuard
+        local triggerRadius = AREA_ARRIVAL_RADIUS + 2 -- 7 studs; 5-stud arrival + a small jitter margin
+        local outsideHoldSeconds = 0.9
+        local retryDelaySeconds = 12
+        while isCurrent() and gui.Parent do
+            local target = selectedTrainingArea
+            if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and not guard.Paused and not autoTweenJoinPending
+                and target and typeof(target.Position) == "Vector3" then
+                local character = player.Character
+                local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                local root = getRoot(character)
+                local characterReady = character ~= nil and humanoid ~= nil and humanoid.Health > 0
+                    and root ~= nil and root:IsA("BasePart") and root:IsDescendantOf(workspace)
+                local movementBusy = ManualTweenState.Active or ManualTweenState.Planning
+                local equipmentBusy = guard.EquipmentBusyUntil ~= nil and os.clock() < guard.EquipmentBusyUntil
+                local transferBusy = guard.TransferPending or ReturnState.Restoring or ReturnState.Tween ~= nil
+                    or (Hop and Hop.Busy) or (Rejoin and Rejoin.Running)
+
+                if not characterReady or movementBusy or equipmentBusy or transferBusy then
+                    guard.OutsideSince = nil
+                else
+                    if guard.LastTargetName ~= target.Name then
+                        guard.LastTargetName = target.Name
+                        guard.OutsideSince = nil
+                    end
+                    local distance = (root.Position - target.Position).Magnitude
+                    if distance <= triggerRadius then
+                        guard.OutsideSince = nil
+                    else
+                        local now = os.clock()
+                        if not guard.OutsideSince then guard.OutsideSince = now end
+                        local outsideLongEnough = now - guard.OutsideSince >= outsideHoldSeconds
+                        local retryReady = not guard.LastAttemptAt or now - guard.LastAttemptAt >= retryDelaySeconds
+                        if outsideLongEnough and retryReady
+                            and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and not guard.Paused
+                            and selectedTrainingArea == target
+                            and not ManualTweenState.Active and not ManualTweenState.Planning
+                            and not (guard.EquipmentBusyUntil ~= nil and os.clock() < guard.EquipmentBusyUntil)
+                            and not guard.TransferPending
+                            and not ReturnState.Restoring and not ReturnState.Tween
+                            and not (Hop and Hop.Busy) and not (Rejoin and Rejoin.Running) then
+                            guard.OutsideSince = nil
+                            guard.LastAttemptAt = now
+                            pushLog(string.format(
+                                "Auto TWEEN guard: %s is %.1f studs away; returning with Natural Flight.",
+                                target.Name, distance
+                            ))
+                            local started = startSelectedAreaTween(target, tweenStatusLabel, true, "TRAINING")
+                            if not started then
+                                pushLog("Auto TWEEN guard could not start the return trip; check movement status.")
+                            end
+                        end
+                    end
+                end
+            else
+                guard.OutsideSince = nil
+            end
+            task.wait(0.4)
+        end
+        guard.Running = false
+    end)
+end
 LT.doHop = doHop
 end -- server hop, rejoin, invisibility and saved-position worker scope
 
