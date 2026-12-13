@@ -3489,3 +3489,4 @@ task.spawn(function()
 end)
 pushLog("Ready • Home dashboard, equipment verification, training/NPC Auto TWEEN and live movement recovery are available.")
 print("[Lucifer's Thrall] Loaded. RightControl hides/shows the UI; use the persistent crest button if minimized.")
+
