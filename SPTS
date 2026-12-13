@@ -7,6 +7,10 @@
 --// Your executor must support queue_on_teleport (or a recognized alias).
 --// Do NOT execute the loader from inside this source file; that would recurse.
 --// =====================================================================
+--// STARTUP REGRESSION FIX:
+--// Dashboard / Equipment / NPC Auto-TWEEN UI state is stored under the single LT table
+--// to reduce the number of long-lived top-level local registers introduced by the UI update.
+--// This preserves those features while avoiding the added register pressure of the prior build.
 --// =====================================================================
 --// Lucifer's Thrall - Nearby Player / Auto Hop / Auto Rejoin / Return Position / Auto Invisibility
 --// Standalone lightweight build using Lucifer's Thrall black / antique-gold / crimson branding.
@@ -28,23 +32,22 @@ local statusLog, Invis, startInvisibleWorker
 local startSelectedAreaTween, stopSelectedAreaTween
 local tweenStatusLabel, npcTweenStatusLabel, npcModeLabel, activeMovementStatusLabel
 local Hop, Rejoin
-local refreshDashboard
-local setEquipmentDashboard
-local requestAutoTweenNpc
-local eventHistory = {}
-local DashboardState = {
-    Movement = "Idle", Target = "None", Distance = "—", Speed = "—",
-    Equipment = "Not checked", EquipmentDetail = "Travel to a training area or verify equipment there.",
-    Nearby = "Waiting for player scan...", Invisibility = "Checking...", Activity = "Hub started.",
+local LT = {
+    eventHistory = {},
+    dashboardState = {
+        Movement = "Idle", Target = "None", Distance = "—", Speed = "—",
+        Equipment = "Not checked", EquipmentDetail = "Travel to a training area or verify equipment there.",
+        Nearby = "Waiting for player scan...", Invisibility = "Checking...", Activity = "Hub started.",
+    },
+    equipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."},
+    autoTweenNpcRequestSerial = 0,
 }
-local EquipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."}
 local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, TargetType = nil, AutoTargetType = nil, Auto = false}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
 local naturalFlightMode = true
 local selectedTrainingArea = nil
 local autoTweenJoinPending = false -- blocks Auto Hop until the saved one-shot destination starts or is skipped
 local autoTweenRequestSerial = 0
-local autoTweenNpcRequestSerial = 0
 local requestAutoTweenTrainingArea = nil
 local AREA_ARRIVAL_RADIUS = 18 -- shared by already-there detection and final arrival verification
 local refreshWeightRows = nil -- assigned after the WEIGHTS page is built
@@ -370,10 +373,10 @@ genv.RYU_NEARBY_GUI = gui
 local function pushLog(message)
     local text = tostring(message)
     if statusLog and statusLog.Parent then statusLog.Text = text end
-    table.insert(eventHistory, 1, os.date("%H:%M:%S") .. "  " .. text)
-    while #eventHistory > 8 do table.remove(eventHistory) end
-    DashboardState.Activity = text
-    if refreshDashboard then refreshDashboard() end
+    table.insert(LT.eventHistory, 1, os.date("%H:%M:%S") .. "  " .. text)
+    while #LT.eventHistory > 8 do table.remove(LT.eventHistory) end
+    LT.dashboardState.Activity = text
+    if LT.refreshDashboard then LT.refreshDashboard() end
 end
 
 -- Auto Execute queue helper adapted from the working full RYU Hub implementation.
@@ -555,21 +558,21 @@ local function makeNavButton(text, y, active)
     round(mark, 3)
     return button, mark
 end
-local homeNavButton, homeNavMark = makeNavButton("   ◆   HOME", 32, CONFIG.LAST_PAGE == "home")
+LT.homeNavButton, LT.homeNavMark = makeNavButton("   ◆   HOME", 32, CONFIG.LAST_PAGE == "home")
 local navButton, navMark = makeNavButton("   ◉   NEARBY PLAYER", 69, CONFIG.LAST_PAGE == "nearby")
 local trainingAreasNavButton, trainingAreasNavMark = makeNavButton("   ⇢   TRAINING AREAS", 106, CONFIG.LAST_PAGE == "trainingAreas")
 local npcsNavButton, npcsNavMark = makeNavButton("   ◎   NPC LOCATIONS", 143, CONFIG.LAST_PAGE == "npcs")
-local equipmentNavButton, equipmentNavMark = makeNavButton("   ✓   EQUIPMENT CHECK", 180, CONFIG.LAST_PAGE == "equipment")
+LT.equipmentNavButton, LT.equipmentNavMark = makeNavButton("   ✓   EQUIPMENT CHECK", 180, CONFIG.LAST_PAGE == "equipment")
 local weightsNavButton, weightsNavMark = makeNavButton("   ⚖   WEIGHTS", 217, CONFIG.LAST_PAGE == "weights")
 make("Frame", {Position = UDim2.fromOffset(12, 260), Size = UDim2.new(1, -24, 0, 1), BackgroundColor3 = C.stroke, BackgroundTransparency = 0.35, BorderSizePixel = 0}, sidebar)
 make("TextLabel", {Position = UDim2.fromOffset(12, 273), Size = UDim2.new(1, -24, 0, 110), BackgroundTransparency = 1, Text = "LUCIFER'S THRALL\n\nFLIGHT • VERIFY • PROTECT\n\nSettings and selected destinations save automatically when executor file support is available.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
 
 local rightPane = make("Frame", {Name = "RightPane", Position = UDim2.fromOffset(180, 52), Size = UDim2.new(1, -188, 1, -60), BackgroundTransparency = 1}, win)
-local homePageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "CONTROL CENTER", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
-local homePageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Lucifer's Thrall  •  live system overview and quick controls", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
-local homeContent = make("ScrollingFrame", {Name = "HomeDashboardContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, rightPane)
-make("UIListLayout", {Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder}, homeContent)
-make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, homeContent)
+LT.homePageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "CONTROL CENTER", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
+LT.homePageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Lucifer's Thrall  •  live system overview and quick controls", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
+LT.homeContent = make("ScrollingFrame", {Name = "HomeDashboardContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y}, rightPane)
+make("UIListLayout", {Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder}, LT.homeContent)
+make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, LT.homeContent)
 
 local nearbyPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "Nearby Player", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
 local nearbyPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "3D detection radius  •  automatic server hop  •  rejoin  •  game invisibility", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
@@ -595,44 +598,44 @@ local weightsContent = make("ScrollingFrame", {Name = "WeightsPageContent", Posi
 make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, weightsContent)
 make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, weightsContent)
 
-local equipmentPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "EQUIPMENT VERIFICATION", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
-local equipmentPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "See what was equipped, what was requested, and what the client can actually verify", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
-local equipmentContent = make("ScrollingFrame", {Name = "EquipmentVerificationContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, rightPane)
-make("UIListLayout", {Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder}, equipmentContent)
-make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, equipmentContent)
+LT.equipmentPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "EQUIPMENT VERIFICATION", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+LT.equipmentPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "See what was equipped, what was requested, and what the client can actually verify", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+LT.equipmentContent = make("ScrollingFrame", {Name = "EquipmentVerificationContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, rightPane)
+make("UIListLayout", {Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder}, LT.equipmentContent)
+make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, LT.equipmentContent)
 
-local equipmentSummaryCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, equipmentContent)
-round(equipmentSummaryCard, 14); border(equipmentSummaryCard, C.accent, 1.1, 0.3)
-make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "LATEST VERIFICATION", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, equipmentSummaryCard)
-local equipmentResultLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "RESULT  •  Waiting", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, equipmentSummaryCard)
-local equipmentCategoryLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 53), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "CATEGORY / AREA  •  —", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, equipmentSummaryCard)
-local equipmentToolLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 73), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "TRAINING TOOL  •  Not checked", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, equipmentSummaryCard)
-local equipmentWeightLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 93), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "WEIGHT  •  Not checked", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, equipmentSummaryCard)
-local equipmentDetailLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 113), Size = UDim2.new(1, -26, 0, 28), BackgroundTransparency = 1, Text = "No equipment verification has run yet.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, equipmentSummaryCard)
-local equipmentCheckButton = make("TextButton", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.btnActive, BorderSizePixel = 0, AutoButtonColor = false, Text = "EQUIP + VERIFY SELECTED AREA", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, equipmentContent)
-round(equipmentCheckButton, 9)
-local equipmentRulesCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 112), BackgroundColor3 = C.card, BackgroundTransparency = 0.16, BorderSizePixel = 0}, equipmentContent)
-round(equipmentRulesCard, 14); border(equipmentRulesCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "WHAT THE HUB CAN VERIFY", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, equipmentRulesCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 29), Size = UDim2.new(1, -26, 0, 74), BackgroundTransparency = 1, Text = "FS: slot 1 + exact Fist Training tool. PSY: slot 3 + exact Meditate tool. BT: slot 2 + any Tool in hand because the source has no named normal BT tool. FS/BT weights: named tools must be found and held before the request. Generic Leg Weight requests do not have a verified removal remote. The client can verify local equipment and request dispatch, not server-side acceptance or actual stat gain.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, equipmentRulesCard)
+LT.equipmentSummaryCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, LT.equipmentContent)
+round(LT.equipmentSummaryCard, 14); border(LT.equipmentSummaryCard, C.accent, 1.1, 0.3)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "LATEST VERIFICATION", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, LT.equipmentSummaryCard)
+LT.equipmentResultLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "RESULT  •  Waiting", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, LT.equipmentSummaryCard)
+LT.equipmentCategoryLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 53), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "CATEGORY / AREA  •  —", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.equipmentSummaryCard)
+LT.equipmentToolLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 73), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "TRAINING TOOL  •  Not checked", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.equipmentSummaryCard)
+LT.equipmentWeightLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 93), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "WEIGHT  •  Not checked", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.equipmentSummaryCard)
+LT.equipmentDetailLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 113), Size = UDim2.new(1, -26, 0, 28), BackgroundTransparency = 1, Text = "No equipment verification has run yet.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, LT.equipmentSummaryCard)
+LT.equipmentCheckButton = make("TextButton", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = C.btnActive, BorderSizePixel = 0, AutoButtonColor = false, Text = "EQUIP + VERIFY SELECTED AREA", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBlack}, LT.equipmentContent)
+round(LT.equipmentCheckButton, 9)
+LT.equipmentRulesCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 112), BackgroundColor3 = C.card, BackgroundTransparency = 0.16, BorderSizePixel = 0}, LT.equipmentContent)
+round(LT.equipmentRulesCard, 14); border(LT.equipmentRulesCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "WHAT THE HUB CAN VERIFY", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, LT.equipmentRulesCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 29), Size = UDim2.new(1, -26, 0, 74), BackgroundTransparency = 1, Text = "FS: slot 1 + exact Fist Training tool. PSY: slot 3 + exact Meditate tool. BT: slot 2 + any Tool in hand because the source has no named normal BT tool. FS/BT weights: named tools must be found and held before the request. Generic Leg Weight requests do not have a verified removal remote. The client can verify local equipment and request dispatch, not server-side acceptance or actual stat gain.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, LT.equipmentRulesCard)
 
-setEquipmentDashboard = function(category, target, result, toolResult, weightResult, detail, resultColor)
-    EquipmentState.Category = tostring(category or EquipmentState.Category)
-    EquipmentState.Target = tostring(target or EquipmentState.Target)
-    EquipmentState.Result = tostring(result or EquipmentState.Result)
-    EquipmentState.Tool = tostring(toolResult or EquipmentState.Tool)
-    EquipmentState.Weight = tostring(weightResult or EquipmentState.Weight)
-    EquipmentState.Detail = tostring(detail or EquipmentState.Detail)
-    DashboardState.Equipment = EquipmentState.Result .. " • " .. EquipmentState.Category
-    if equipmentResultLabel and equipmentResultLabel.Parent then
-        equipmentResultLabel.Text = "RESULT  •  " .. EquipmentState.Result
-        equipmentResultLabel.TextColor3 = resultColor or C.text
-        equipmentCategoryLabel.Text = "CATEGORY / AREA  •  " .. EquipmentState.Category .. " / " .. EquipmentState.Target
-        equipmentToolLabel.Text = "TRAINING TOOL  •  " .. EquipmentState.Tool
-        equipmentWeightLabel.Text = "WEIGHT  •  " .. EquipmentState.Weight
-        equipmentDetailLabel.Text = EquipmentState.Detail
+LT.setEquipmentDashboard = function(category, target, result, toolResult, weightResult, detail, resultColor)
+    LT.equipmentState.Category = tostring(category or LT.equipmentState.Category)
+    LT.equipmentState.Target = tostring(target or LT.equipmentState.Target)
+    LT.equipmentState.Result = tostring(result or LT.equipmentState.Result)
+    LT.equipmentState.Tool = tostring(toolResult or LT.equipmentState.Tool)
+    LT.equipmentState.Weight = tostring(weightResult or LT.equipmentState.Weight)
+    LT.equipmentState.Detail = tostring(detail or LT.equipmentState.Detail)
+    LT.dashboardState.Equipment = LT.equipmentState.Result .. " • " .. LT.equipmentState.Category
+    if LT.equipmentResultLabel and LT.equipmentResultLabel.Parent then
+        LT.equipmentResultLabel.Text = "RESULT  •  " .. LT.equipmentState.Result
+        LT.equipmentResultLabel.TextColor3 = resultColor or C.text
+        LT.equipmentCategoryLabel.Text = "CATEGORY / AREA  •  " .. LT.equipmentState.Category .. " / " .. LT.equipmentState.Target
+        LT.equipmentToolLabel.Text = "TRAINING TOOL  •  " .. LT.equipmentState.Tool
+        LT.equipmentWeightLabel.Text = "WEIGHT  •  " .. LT.equipmentState.Weight
+        LT.equipmentDetailLabel.Text = LT.equipmentState.Detail
     end
-    if refreshDashboard then refreshDashboard() end
+    if LT.refreshDashboard then LT.refreshDashboard() end
 end
 
 local function switchPage(pageName)
@@ -646,7 +649,7 @@ local function switchPage(pageName)
     local showEquipment = pageName == "equipment"
     local showWeights = pageName == "weights"
 
-    homePageTitle.Visible, homePageSubtitle.Visible, homeContent.Visible = showHome, showHome, showHome
+    LT.homePageTitle.Visible, LT.homePageSubtitle.Visible, LT.homeContent.Visible = showHome, showHome, showHome
     nearbyPageTitle.Visible = showNearby
     nearbyPageSubtitle.Visible = showNearby
     content.Visible = showNearby
@@ -656,19 +659,19 @@ local function switchPage(pageName)
     npcsPageTitle.Visible = showNPCs
     npcsPageSubtitle.Visible = showNPCs
     npcsContent.Visible = showNPCs
-    equipmentPageTitle.Visible = showEquipment
-    equipmentPageSubtitle.Visible = showEquipment
-    equipmentContent.Visible = showEquipment
+    LT.equipmentPageTitle.Visible = showEquipment
+    LT.equipmentPageSubtitle.Visible = showEquipment
+    LT.equipmentContent.Visible = showEquipment
     weightsPageTitle.Visible = showWeights
     weightsPageSubtitle.Visible = showWeights
     weightsContent.Visible = showWeights
 
     local navState = {
-        {homeNavButton, homeNavMark, showHome},
+        {LT.homeNavButton, LT.homeNavMark, showHome},
         {navButton, navMark, showNearby},
         {trainingAreasNavButton, trainingAreasNavMark, showTrainingAreas},
         {npcsNavButton, npcsNavMark, showNPCs},
-        {equipmentNavButton, equipmentNavMark, showEquipment},
+        {LT.equipmentNavButton, LT.equipmentNavMark, showEquipment},
         {weightsNavButton, weightsNavMark, showWeights},
     }
     for _, item in ipairs(navState) do
@@ -677,13 +680,13 @@ local function switchPage(pageName)
         item[2].Visible = item[3]
     end
     scheduleSaveConfig()
-    if refreshDashboard then refreshDashboard() end
+    if LT.refreshDashboard then LT.refreshDashboard() end
 end
-track(homeNavButton.Activated:Connect(function() switchPage("home") end))
+track(LT.homeNavButton.Activated:Connect(function() switchPage("home") end))
 track(navButton.Activated:Connect(function() switchPage("nearby") end))
 track(trainingAreasNavButton.Activated:Connect(function() switchPage("trainingAreas") end))
 track(npcsNavButton.Activated:Connect(function() switchPage("npcs") end))
-track(equipmentNavButton.Activated:Connect(function() switchPage("equipment") end))
+track(LT.equipmentNavButton.Activated:Connect(function() switchPage("equipment") end))
 track(weightsNavButton.Activated:Connect(function() switchPage("weights") end))
 
 local statusCard = make("Frame", {LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 78), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, content)
@@ -721,51 +724,51 @@ local function makeToggleRow(parent, y, symbol, title, description, initial, cal
 end
 
 -- Home dashboard: concise, live read-only overview and one-click page navigation.
-local homeHero = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.08, BorderSizePixel = 0}, homeContent)
-round(homeHero, 15); border(homeHero, C.accent, 1.2, 0.28)
-local homeHeroFallback = make("TextLabel", {Position = UDim2.fromOffset(12, 9), Size = UDim2.fromOffset(62, 62), BackgroundTransparency = 1, Text = "♛", TextColor3 = C.accent, TextSize = 45, Font = Enum.Font.GothamBlack}, homeHero)
+LT.homeHero = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.08, BorderSizePixel = 0}, LT.homeContent)
+round(LT.homeHero, 15); border(LT.homeHero, C.accent, 1.2, 0.28)
+LT.homeHeroFallback = make("TextLabel", {Position = UDim2.fromOffset(12, 9), Size = UDim2.fromOffset(62, 62), BackgroundTransparency = 1, Text = "♛", TextColor3 = C.accent, TextSize = 45, Font = Enum.Font.GothamBlack}, LT.homeHero)
 if LUCIFERS_THRALL_LOGO_IMAGE then
-    homeHeroFallback.Visible = false
-    make("ImageLabel", {Position = UDim2.fromOffset(11, 8), Size = UDim2.fromOffset(64, 64), BackgroundTransparency = 1, Image = LUCIFERS_THRALL_LOGO_IMAGE, ScaleType = Enum.ScaleType.Fit}, homeHero)
+    LT.homeHeroFallback.Visible = false
+    make("ImageLabel", {Position = UDim2.fromOffset(11, 8), Size = UDim2.fromOffset(64, 64), BackgroundTransparency = 1, Image = LUCIFERS_THRALL_LOGO_IMAGE, ScaleType = Enum.ScaleType.Fit}, LT.homeHero)
 end
-make("TextLabel", {Position = UDim2.fromOffset(86, 15), Size = UDim2.new(1, -98, 0, 22), BackgroundTransparency = 1, Text = "LUCIFER'S THRALL", TextColor3 = C.text, TextSize = 15, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, homeHero)
-make("TextLabel", {Position = UDim2.fromOffset(87, 39), Size = UDim2.new(1, -99, 0, 26), BackgroundTransparency = 1, Text = "CONTROL CENTER  •  FLIGHT  •  EQUIPMENT  •  PROTECTION", TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBold, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left}, homeHero)
+make("TextLabel", {Position = UDim2.fromOffset(86, 15), Size = UDim2.new(1, -98, 0, 22), BackgroundTransparency = 1, Text = "LUCIFER'S THRALL", TextColor3 = C.text, TextSize = 15, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, LT.homeHero)
+make("TextLabel", {Position = UDim2.fromOffset(87, 39), Size = UDim2.new(1, -99, 0, 26), BackgroundTransparency = 1, Text = "CONTROL CENTER  •  FLIGHT  •  EQUIPMENT  •  PROTECTION", TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBold, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left}, LT.homeHero)
 
-local homeStatusCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, homeContent)
-round(homeStatusCard, 14); border(homeStatusCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "LIVE SYSTEMS", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, homeStatusCard)
-local dashMovementLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 19), BackgroundTransparency = 1, Text = "MOVEMENT  •  Idle", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, homeStatusCard)
-local dashTargetLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 52), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "DESTINATION  •  None", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, homeStatusCard)
-local dashEquipmentLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 72), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "EQUIPMENT  •  Not checked", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, homeStatusCard)
-local dashNearbyLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 92), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "NEARBY  •  Waiting for scan", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, homeStatusCard)
-local dashInvisLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 112), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "INVISIBILITY  •  Checking...", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, homeStatusCard)
+LT.homeStatusCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, LT.homeContent)
+round(LT.homeStatusCard, 14); border(LT.homeStatusCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "LIVE SYSTEMS", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, LT.homeStatusCard)
+LT.dashMovementLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 0, 19), BackgroundTransparency = 1, Text = "MOVEMENT  •  Idle", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.homeStatusCard)
+LT.dashTargetLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 52), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "DESTINATION  •  None", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.homeStatusCard)
+LT.dashEquipmentLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 72), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "EQUIPMENT  •  Not checked", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.homeStatusCard)
+LT.dashNearbyLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 92), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "NEARBY  •  Waiting for scan", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.homeStatusCard)
+LT.dashInvisLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 112), Size = UDim2.new(1, -26, 0, 18), BackgroundTransparency = 1, Text = "INVISIBILITY  •  Checking...", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, LT.homeStatusCard)
 
-local homeQuickCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 74), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, homeContent)
-round(homeQuickCard, 14); border(homeQuickCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 8), Size = UDim2.new(1, -26, 0, 14), BackgroundTransparency = 1, Text = "QUICK ACCESS", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, homeQuickCard)
-local function quickPageButton(label, xScale, widthScale, page)
-    local b = make("TextButton", {Position = UDim2.new(xScale, 0, 0, 31), Size = UDim2.new(widthScale, -5, 0, 29), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = label, TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBlack}, homeQuickCard)
+LT.homeQuickCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 74), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, LT.homeContent)
+round(LT.homeQuickCard, 14); border(LT.homeQuickCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 8), Size = UDim2.new(1, -26, 0, 14), BackgroundTransparency = 1, Text = "QUICK ACCESS", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, LT.homeQuickCard)
+LT.quickPageButton = function(label, xScale, widthScale, page)
+    local b = make("TextButton", {Position = UDim2.new(xScale, 0, 0, 31), Size = UDim2.new(widthScale, -5, 0, 29), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = label, TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBlack}, LT.homeQuickCard)
     round(b, 8)
     b.Activated:Connect(function() switchPage(page) end)
     return b
 end
-quickPageButton("TRAINING", 0.02, 0.32, "trainingAreas")
-quickPageButton("NPCS", 0.34, 0.30, "npcs")
-quickPageButton("EQUIPMENT", 0.64, 0.34, "equipment")
+LT.quickPageButton("TRAINING", 0.02, 0.32, "trainingAreas")
+LT.quickPageButton("NPCS", 0.34, 0.30, "npcs")
+LT.quickPageButton("EQUIPMENT", 0.64, 0.34, "equipment")
 
-local homeActivityCard = make("Frame", {LayoutOrder = 4, Size = UDim2.new(1, 0, 0, 86), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, homeContent)
+local homeActivityCard = make("Frame", {LayoutOrder = 4, Size = UDim2.new(1, 0, 0, 86), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, LT.homeContent)
 round(homeActivityCard, 14); border(homeActivityCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 8), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "RECENT ACTIVITY", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, homeActivityCard)
-local dashActivityLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 50), BackgroundTransparency = 1, Text = "Hub started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Code, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, homeActivityCard)
+LT.dashActivityLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 50), BackgroundTransparency = 1, Text = "Hub started.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Code, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, homeActivityCard)
 
-refreshDashboard = function()
-    if dashMovementLabel and dashMovementLabel.Parent then
-        dashMovementLabel.Text = "MOVEMENT  •  " .. tostring(DashboardState.Movement) .. "  •  " .. tostring(DashboardState.Distance) .. "  •  " .. tostring(DashboardState.Speed)
-        dashTargetLabel.Text = "DESTINATION  •  " .. tostring(DashboardState.Target)
-        dashEquipmentLabel.Text = "EQUIPMENT  •  " .. tostring(DashboardState.Equipment)
-        dashNearbyLabel.Text = "NEARBY  •  " .. tostring(DashboardState.Nearby)
-        dashInvisLabel.Text = "INVISIBILITY  •  " .. tostring(DashboardState.Invisibility)
-        dashActivityLabel.Text = table.concat(eventHistory, "\n")
+LT.refreshDashboard = function()
+    if LT.dashMovementLabel and LT.dashMovementLabel.Parent then
+        LT.dashMovementLabel.Text = "MOVEMENT  •  " .. tostring(LT.dashboardState.Movement) .. "  •  " .. tostring(LT.dashboardState.Distance) .. "  •  " .. tostring(LT.dashboardState.Speed)
+        LT.dashTargetLabel.Text = "DESTINATION  •  " .. tostring(LT.dashboardState.Target)
+        LT.dashEquipmentLabel.Text = "EQUIPMENT  •  " .. tostring(LT.dashboardState.Equipment)
+        LT.dashNearbyLabel.Text = "NEARBY  •  " .. tostring(LT.dashboardState.Nearby)
+        LT.dashInvisLabel.Text = "INVISIBILITY  •  " .. tostring(LT.dashboardState.Invisibility)
+        LT.dashActivityLabel.Text = table.concat(LT.eventHistory, "\n")
     end
 end
 
@@ -1506,10 +1509,10 @@ end
 
 local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     if not area or not area.Group then
-        setEquipmentDashboard("NPC", area and area.Name or "NPC destination", "NOT APPLICABLE", "No training tool required", "No training weight applied", "NPC movement only. No training tool/weight is applied for NPC locations.", C.sub)
+        LT.setEquipmentDashboard("NPC", area and area.Name or "NPC destination", "NOT APPLICABLE", "No training tool required", "No training weight applied", "NPC movement only. No training tool/weight is applied for NPC locations.", C.sub)
         return true, "NPC destination: no training tool or weight applied."
     end
-    setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
+    LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
     local group = area.Group
     if group ~= "FS" and group ~= "BT" and group ~= "PSY" and group ~= "MS" and group ~= "JF" then
         return true, "No training equipment mapping for " .. tostring(group) .. "."
@@ -1526,7 +1529,7 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     local okTool, toolMessage = equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, okWeight)
     local combined = toolMessage .. " " .. weightMessage
     local okFinal = okTool and okWeight
-    setEquipmentDashboard(area.Group, area.Name, okFinal and "LOCAL CHECK PASSED" or "CHECK FAILED", toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
+    LT.setEquipmentDashboard(area.Group, area.Name, okFinal and "LOCAL CHECK PASSED" or "CHECK FAILED", toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
     if not okTool then
         return false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage)
     end
@@ -1576,9 +1579,9 @@ stopSelectedAreaTween = function(message, quiet, requestedStatusLabel)
     end
     if activeMovementStatusLabel == label then activeMovementStatusLabel = nil end
     if not quiet and message then
-        DashboardState.Movement = "Stopped"
-        DashboardState.Speed = "0 studs/s"
-        DashboardState.Distance = "—"
+        LT.dashboardState.Movement = "Stopped"
+        LT.dashboardState.Speed = "0 studs/s"
+        LT.dashboardState.Distance = "—"
         pushLog(message)
     end
 end
@@ -1633,23 +1636,23 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
     if distance <= AREA_ARRIVAL_RADIUS then
         statusTarget.Text = string.format("Already inside %s arrival radius (%.1f studs). Skipping flight and verifying...", area.Name, distance)
         statusTarget.TextColor3 = C.accent
-        DashboardState.Movement = "Already at destination"
-        DashboardState.Target = area.Name
-        DashboardState.Distance = string.format("%.0f studs", distance)
-        DashboardState.Speed = "0 studs/s"
-        if refreshDashboard then refreshDashboard() end
+        LT.dashboardState.Movement = "Already at destination"
+        LT.dashboardState.Target = area.Name
+        LT.dashboardState.Distance = string.format("%.0f studs", distance)
+        LT.dashboardState.Speed = "0 studs/s"
+        if LT.refreshDashboard then LT.refreshDashboard() end
         activeMovementStatusLabel = nil
         task.spawn(function()
             local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character)
             if isCurrent() and statusTarget.Parent and player.Character == character then
                 statusTarget.Text = (equipOk and "Already at " or "At destination, but verification failed: ") .. area.Name .. " • " .. equipMessage
                 statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
-                DashboardState.Movement = "Already verified"
-                DashboardState.Target = area.Name
-                DashboardState.Distance = string.format("%.0f studs", distance)
-                DashboardState.Speed = "0 studs/s"
+                LT.dashboardState.Movement = "Already verified"
+                LT.dashboardState.Target = area.Name
+                LT.dashboardState.Distance = string.format("%.0f studs", distance)
+                LT.dashboardState.Speed = "0 studs/s"
                 pushLog("Position check: already at " .. area.Name .. ". " .. equipMessage)
-                if refreshDashboard then refreshDashboard() end
+                if LT.refreshDashboard then LT.refreshDashboard() end
             end
         end)
         return true
@@ -1673,18 +1676,18 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
     activeMovementStatusLabel = statusTarget
     statusTarget.Text = "TWEEN STARTED • preparing flight to " .. area.Name .. "..."
     statusTarget.TextColor3 = C.accent
-    DashboardState.Movement = "Preparing flight"
-    if refreshDashboard then refreshDashboard() end
+    LT.dashboardState.Movement = "Preparing flight"
+    if LT.refreshDashboard then LT.refreshDashboard() end
     ManualTweenState.TargetName = area.Name
     ManualTweenState.TargetPosition = destination
     ManualTweenState.TargetType = destinationType
     ManualTweenState.AutoTargetType = autoStarted == true and destinationType or nil
     ManualTweenState.Auto = autoStarted == true
-    DashboardState.Movement = "Planning"
-    DashboardState.Target = area.Name
-    DashboardState.Distance = string.format("%.0f studs", distance)
-    DashboardState.Speed = "—"
-    if refreshDashboard then refreshDashboard() end
+    LT.dashboardState.Movement = "Planning"
+    LT.dashboardState.Target = area.Name
+    LT.dashboardState.Distance = string.format("%.0f studs", distance)
+    LT.dashboardState.Speed = "—"
+    if LT.refreshDashboard then LT.refreshDashboard() end
     pushLog((autoStarted == true and "Auto Tween started immediately for " or "TWEEN pressed once: flight request started for ") .. area.Name .. ".")
 
     task.spawn(function()
@@ -1905,11 +1908,11 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                     local finalDistance = (destination - root.Position).Magnitude
                     statusTarget.Text = string.format("FLYING • %.0f studs • route %d/%d • %.1f studs/s", finalDistance, waypointIndex, #route, lastSpeedEstimate)
                     statusTarget.TextColor3 = stallRecoveryCount > 0 and Color3.fromRGB(255, 190, 110) or C.accent
-                    DashboardState.Movement = stallRecoveryCount > 0 and ("Recovering route " .. tostring(stallRecoveryCount)) or "Flying"
-                    DashboardState.Target = area.Name
-                    DashboardState.Distance = string.format("%.0f studs", finalDistance)
-                    DashboardState.Speed = string.format("%.1f studs/s", lastSpeedEstimate)
-                    if refreshDashboard then refreshDashboard() end
+                    LT.dashboardState.Movement = stallRecoveryCount > 0 and ("Recovering route " .. tostring(stallRecoveryCount)) or "Flying"
+                    LT.dashboardState.Target = area.Name
+                    LT.dashboardState.Distance = string.format("%.0f studs", finalDistance)
+                    LT.dashboardState.Speed = string.format("%.1f studs/s", lastSpeedEstimate)
+                    if LT.refreshDashboard then LT.refreshDashboard() end
                 end
                 task.wait(0.15)
             end
@@ -1932,18 +1935,18 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                     local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
                     statusTarget.Text = "ARRIVED • " .. area.Name .. " • " .. equipMessage
                     statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
-                    DashboardState.Movement = "Arrived"
-                    DashboardState.Target = area.Name
-                    DashboardState.Distance = string.format("%.1f studs", finalDistance)
-                    DashboardState.Speed = "0 studs/s"
+                    LT.dashboardState.Movement = "Arrived"
+                    LT.dashboardState.Target = area.Name
+                    LT.dashboardState.Distance = string.format("%.1f studs", finalDistance)
+                    LT.dashboardState.Speed = "0 studs/s"
                     pushLog("Flight arrived at " .. area.Name .. ". Equipment: " .. equipMessage)
                 else
                     statusTarget.Text = string.format("Flight ended %.0f studs from %s; arrival not verified.", finalDistance, area.Name)
                     statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-                    DashboardState.Movement = "Arrival not verified"
-                    DashboardState.Target = area.Name
-                    DashboardState.Distance = string.format("%.0f studs", finalDistance)
-                    DashboardState.Speed = "0 studs/s"
+                    LT.dashboardState.Movement = "Arrival not verified"
+                    LT.dashboardState.Target = area.Name
+                    LT.dashboardState.Distance = string.format("%.0f studs", finalDistance)
+                    LT.dashboardState.Speed = "0 studs/s"
                     pushLog("Flight ended without arrival verification for " .. area.Name .. ".")
                 end
             elseif isCurrent() then
@@ -1951,12 +1954,12 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 local shortMessage = string.match(message, "([^\n]+)") or message
                 statusTarget.Text = "Flight stopped: " .. string.sub(shortMessage, 1, 120)
                 statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
-                DashboardState.Movement = "Stopped / needs review"
-                DashboardState.Distance = "—"
-                DashboardState.Speed = "0 studs/s"
+                LT.dashboardState.Movement = "Stopped / needs review"
+                LT.dashboardState.Distance = "—"
+                LT.dashboardState.Speed = "0 studs/s"
                 pushLog("Flight stopped: " .. string.sub(shortMessage, 1, 120))
             end
-            if refreshDashboard then refreshDashboard() end
+            if LT.refreshDashboard then LT.refreshDashboard() end
         end
     end)
     return true
@@ -2451,7 +2454,7 @@ setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO 
     CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = value
     if value then
         CONFIG.AUTO_TWEEN_NPC_ON_JOIN = false
-        autoTweenNpcRequestSerial += 1
+        LT.autoTweenNpcRequestSerial += 1
         if ManualTweenState.Auto and ManualTweenState.AutoTargetType == "NPC" then
             stopSelectedAreaTween("Training Auto TWEEN taking control from NPC Auto TWEEN.")
         end
@@ -2535,7 +2538,7 @@ for index, spot in ipairs(NPC_SPOTS) do
         selectedNpcLabel.Text = "Selected: " .. spot.Name .. "  •  " .. positionText
         refreshNpcRows()
         saveConfig()
-        if requestAutoTweenNpc then requestAutoTweenNpc(spot, "selection changed") end
+        if LT.requestAutoTweenNpc then LT.requestAutoTweenNpc(spot, "selection changed") end
     end)
     table.insert(npcRows, {Spot = spot, Button = rowButton})
 end
@@ -2566,13 +2569,13 @@ npcStopButton.Activated:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.", false, npcTweenStatusLabel) end
 end)
 
-requestAutoTweenNpc = function(spot, reason)
+LT.requestAutoTweenNpc = function(spot, reason)
     if not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or not spot or typeof(spot.Position) ~= "Vector3" then return end
-    autoTweenNpcRequestSerial += 1
-    local requestId = autoTweenNpcRequestSerial
+    LT.autoTweenNpcRequestSerial += 1
+    local requestId = LT.autoTweenNpcRequestSerial
     task.spawn(function()
         task.wait(0.08)
-        if not isCurrent() or not gui.Parent or requestId ~= autoTweenNpcRequestSerial
+        if not isCurrent() or not gui.Parent or requestId ~= LT.autoTweenNpcRequestSerial
             or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or selectedNpcSpot ~= spot then return end
         if ManualTweenState.Active or ManualTweenState.Planning then
             if ManualTweenState.TargetType == "NPC" and ManualTweenState.TargetName == spot.Name
@@ -2585,7 +2588,7 @@ requestAutoTweenNpc = function(spot, reason)
             stopSelectedAreaTween("Auto TWEEN retargeting to NPC " .. spot.Name .. ".", true)
             task.wait(0.12)
         end
-        if requestId ~= autoTweenNpcRequestSerial or not isCurrent() or not gui.Parent
+        if requestId ~= LT.autoTweenNpcRequestSerial or not isCurrent() or not gui.Parent
             or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or selectedNpcSpot ~= spot then return end
         autoTweenJoinPending = false
         local destination = spot.Position + NPC_SPOT_OFFSET
@@ -2610,9 +2613,9 @@ setAutoTweenNpcOnJoin = makeToggleRow(npcControlsCard, 122, "↻", "AUTO TWEEN S
         autoTweenJoinPending = false
         pushLog("NPC Auto TWEEN ON: moving to " .. selectedNpcSpot.Name .. " now.")
         saveConfig()
-        if requestAutoTweenNpc then requestAutoTweenNpc(selectedNpcSpot, "enabled") end
+        if LT.requestAutoTweenNpc then LT.requestAutoTweenNpc(selectedNpcSpot, "enabled") end
     else
-        autoTweenNpcRequestSerial += 1
+        LT.autoTweenNpcRequestSerial += 1
         if ManualTweenState.Auto and ManualTweenState.AutoTargetType == "NPC" then
             stopSelectedAreaTween("NPC Auto TWEEN turned OFF by user.")
         end
@@ -2784,19 +2787,19 @@ border(weightsStatusCard)
 weightsStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(12, 8), Size = UDim2.new(1, -24, 0, 32), BackgroundTransparency = 1, Text = "Ready. Weight settings apply after you arrive at a selected training area.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightsStatusCard)
 refreshWeightRows()
 
-equipmentCheckButton.Activated:Connect(function()
+LT.equipmentCheckButton.Activated:Connect(function()
     local selected = selectedTrainingArea
     if not selected then
-        setEquipmentDashboard("—", "—", "NO SELECTION", "Not checked", "Not checked", "Select a training area first.", Color3.fromRGB(255, 170, 90))
+        LT.setEquipmentDashboard("—", "—", "NO SELECTION", "Not checked", "Not checked", "Select a training area first.", Color3.fromRGB(255, 170, 90))
         return
     end
     local character = player.Character
     local root = getRoot(character)
     if not root or (root.Position - selected.Position).Magnitude > AREA_ARRIVAL_RADIUS then
-        setEquipmentDashboard(selected.Group, selected.Name, "POSITION NOT VERIFIED", "Not checked", "Not checked", "You are not inside the selected area's " .. tostring(AREA_ARRIVAL_RADIUS) .. "-stud arrival radius. TWEEN there first; no equipment request was sent.", Color3.fromRGB(255, 170, 90))
+        LT.setEquipmentDashboard(selected.Group, selected.Name, "POSITION NOT VERIFIED", "Not checked", "Not checked", "You are not inside the selected area's " .. tostring(AREA_ARRIVAL_RADIUS) .. "-stud arrival radius. TWEEN there first; no equipment request was sent.", Color3.fromRGB(255, 170, 90))
         return
     end
-    setEquipmentDashboard(selected.Group, selected.Name, "VERIFYING", "Checking...", "Checking...", "Checking the selected area's training tool and optional weight request.", C.accent)
+    LT.setEquipmentDashboard(selected.Group, selected.Name, "VERIFYING", "Checking...", "Checking...", "Checking the selected area's training tool and optional weight request.", C.accent)
     task.spawn(function()
         local okCheck, message = equipTrainingToolsAfterArrival(selected, character, nil)
         if isCurrent() then
@@ -2806,7 +2809,7 @@ equipmentCheckButton.Activated:Connect(function()
         end
     end)
 end)
-if refreshDashboard then refreshDashboard() end
+if LT.refreshDashboard then LT.refreshDashboard() end
 
 -- Radius circle is visible by default, independently of whether Auto Hop is enabled.
 if player.Character then queuePreview(player.Character) end
@@ -3271,26 +3274,26 @@ task.spawn(function()
         if other and distance then
             nearbyStatus.Text = string.format("Nearby: %s  •  %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
             nearbyStatus.TextColor3 = Color3.fromRGB(255, 170, 90)
-            DashboardState.Nearby = string.format("%s at %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
+            LT.dashboardState.Nearby = string.format("%s at %.0f / %d studs", other.Name, distance, CONFIG.AUTO_HOP_RADIUS)
             if CONFIG.AUTO_HOP_ENABLED and not autoTweenJoinPending and not ManualTweenState.Active and not ReturnState.Restoring and not Hop.Busy and (os.clock() - Hop.LastAt) >= 20 then
                 doHop(other.Name .. " at " .. string.format("%.0f studs", distance))
             end
         else
             nearbyStatus.Text = "Nearby: no non-friend player inside the radius"
             nearbyStatus.TextColor3 = C.text
-            DashboardState.Nearby = "No non-friend inside radius"
+            LT.dashboardState.Nearby = "No non-friend inside radius"
         end
         if Invis.On then
             invisStatus.Text = "Invisibility: " .. (Invis.Invisible and "ACTIVE" or "requesting game skill")
             invisStatus.TextColor3 = Invis.Invisible and Color3.fromRGB(120, 220, 155) or C.sub
-            DashboardState.Invisibility = Invis.Invisible and "ACTIVE" or "Requesting game skill"
+            LT.dashboardState.Invisibility = Invis.Invisible and "ACTIVE" or "Requesting game skill"
         else
             invisStatus.Text = "Invisibility: OFF"
             invisStatus.TextColor3 = C.sub
-            DashboardState.Invisibility = "OFF"
+            LT.dashboardState.Invisibility = "OFF"
         end
         updatePreview()
-        if refreshDashboard then refreshDashboard() end
+        if LT.refreshDashboard then LT.refreshDashboard() end
         task.wait(0.5)
     end
 end)
