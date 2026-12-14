@@ -34,10 +34,18 @@ local tweenStatusLabel, npcTweenStatusLabel, npcModeLabel, activeMovementStatusL
 local Hop, Rejoin
 local LT
 LT = {
-    TransferLock = {Owner = nil, Generation = 0, InFlight = false, StartedAt = nil},
+    TransferLock = {Owner = nil, Generation = 0, InFlight = false, StartedAt = nil, FailureFenceUntil = 0},
+    EquipmentLock = {Owner = nil, Generation = 0, StartedAt = nil},
+    safetyPaused = false,
+    safetyPauseSnapshot = nil,
+    lastSafePosition = nil,
+    healthState = {Items = {}, LastUpdated = 0, Overall = "CHECKING"},
+    diagnosticHistory = {},
+    diagnosticPageBuilt = false,
+    npcAutoManualPaused = false,
     acquireTransferLock = function(owner)
         local lock = LT.TransferLock
-        if lock.Owner ~= nil or lock.InFlight then return nil end
+        if lock.Owner ~= nil or lock.InFlight or os.clock() < (lock.FailureFenceUntil or 0) then return nil end
         lock.Generation += 1
         lock.Owner = owner
         lock.StartedAt = os.clock()
@@ -75,7 +83,26 @@ LT = {
             or (Hop ~= nil and Hop.Busy == true)
             or (Rejoin ~= nil and (Rejoin.Running == true or Rejoin.Requested == true))
     end,
+    acquireEquipmentLock = function(owner)
+        local lock = LT.EquipmentLock
+        if lock.Owner ~= nil then return nil end
+        lock.Generation += 1
+        lock.Owner = owner
+        lock.StartedAt = os.clock()
+        return lock.Generation
+    end,
+    releaseEquipmentLock = function(owner, generation)
+        local lock = LT.EquipmentLock
+        if lock.Owner ~= owner or (generation ~= nil and lock.Generation ~= generation) then return false end
+        lock.Owner = nil
+        lock.StartedAt = nil
+        return true
+    end,
+    isEquipmentBusy = function()
+        return LT.EquipmentLock.Owner ~= nil
+    end,
     isPlayerNearRoute = nil,
+    isPlayerNearRouteSegment = nil,
     eventHistory = {},
     dashboardState = {
         Movement = "Idle", Target = "None", Distance = "—", Speed = "—",
@@ -85,7 +112,7 @@ LT = {
     equipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."},
     autoTweenNpcRequestSerial = 0,
     -- One monitor enforces the selected training destination while Training Auto TWEEN is ON.
-    trainingAreaGuard = {Paused = false, OutsideSince = nil, LastAttemptAt = nil, LastTargetName = nil, TransferPending = false, EquipmentBusySerial = 0, Running = false, ManualMoveGraceUntil = 0},
+    trainingAreaGuard = {Paused = false, ManualPaused = false, ManualPauseReason = nil, OutsideSince = nil, LastAttemptAt = nil, LastTargetName = nil, TransferPending = false, EquipmentBusySerial = 0, Running = false, ManualMoveGraceUntil = 0},
 }
 local ManualTweenState = {Active = false, Planning = false, Tween = nil, Serial = 0, Character = nil, Humanoid = nil, Root = nil, Mode = nil, TargetName = nil, TargetPosition = nil, TargetType = nil, AutoTargetType = nil, Auto = false, NoclipOriginal = nil, NoclipUntil = nil, NoclipAddedConnection = nil}
 local NaturalFlightState = {Active = false, Backend = nil, PressedKeys = {}, Camera = nil, CameraRotation = nil, AimConnection = nil}
@@ -320,7 +347,8 @@ LUCIFERS_THRALL_LOGO_IMAGE = resolveLucifersThrallLogo()
 
 -- Only settings needed by the remaining features.
 local CONFIG = {
-    CONFIG_VERSION = 5,
+    CONFIG_VERSION = 6,
+    GLOBAL_SAFETY_PAUSED = false,
     SAFE_FLIGHT_MODE = true, -- default strict mode: no blind route fallback and no emergency noclip
     AUTO_TWEEN_RETURN_DISTANCE = 8,
     AUTO_HOP_ENABLED = false,
@@ -380,6 +408,7 @@ local function loadConfig()
     if type(data.AUTO_REJOIN) == "boolean" then CONFIG.AUTO_REJOIN = data.AUTO_REJOIN end
     if type(data.AUTO_RETURN_POSITION) == "boolean" then CONFIG.AUTO_RETURN_POSITION = data.AUTO_RETURN_POSITION end
     if type(data.SAFE_FLIGHT_MODE) == "boolean" then CONFIG.SAFE_FLIGHT_MODE = data.SAFE_FLIGHT_MODE end
+    if type(data.GLOBAL_SAFETY_PAUSED) == "boolean" then CONFIG.GLOBAL_SAFETY_PAUSED = data.GLOBAL_SAFETY_PAUSED end
     local autoReturnDistance = tonumber(data.AUTO_TWEEN_RETURN_DISTANCE)
     if autoReturnDistance then
         CONFIG.AUTO_TWEEN_RETURN_DISTANCE = math.clamp(math.floor(autoReturnDistance + 0.5), 7, 40)
@@ -457,6 +486,8 @@ local function scheduleSaveConfig()
     end)
 end
 loadConfig()
+LT.safetyPaused = CONFIG.GLOBAL_SAFETY_PAUSED == true
+LT.trainingAreaGuard.Paused = LT.safetyPaused
 autoTweenJoinPending = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN == true or CONFIG.AUTO_TWEEN_NPC_ON_JOIN == true
 
 -- Build the familiar RYU Hub main window and single-page sidebar.
@@ -468,10 +499,14 @@ genv.RYU_NEARBY_GUI = gui
 local function pushLog(message)
     local text = tostring(message)
     if statusLog and statusLog.Parent then statusLog.Text = text end
-    table.insert(LT.eventHistory, 1, os.date("%H:%M:%S") .. "  " .. text)
+    local stamped = os.date("%H:%M:%S") .. "  " .. text
+    table.insert(LT.eventHistory, 1, stamped)
     while #LT.eventHistory > 8 do table.remove(LT.eventHistory) end
+    table.insert(LT.diagnosticHistory, 1, stamped)
+    while #LT.diagnosticHistory > 12 do table.remove(LT.diagnosticHistory) end
     LT.dashboardState.Activity = text
     if LT.refreshDashboard then LT.refreshDashboard() end
+    if LT.refreshDiagnostics then LT.refreshDiagnostics() end
 end
 
 -- Auto Execute queue helper adapted from the working full RYU Hub implementation.
@@ -659,8 +694,9 @@ local trainingAreasNavButton, trainingAreasNavMark = makeNavButton("   ⇢   TRA
 local npcsNavButton, npcsNavMark = makeNavButton("   ◎   NPC LOCATIONS", 143, CONFIG.LAST_PAGE == "npcs")
 LT.equipmentNavButton, LT.equipmentNavMark = makeNavButton("   ✓   EQUIPMENT CHECK", 180, CONFIG.LAST_PAGE == "equipment")
 local weightsNavButton, weightsNavMark = makeNavButton("   ⚖   WEIGHTS", 217, CONFIG.LAST_PAGE == "weights")
-make("Frame", {Position = UDim2.fromOffset(12, 260), Size = UDim2.new(1, -24, 0, 1), BackgroundColor3 = C.stroke, BackgroundTransparency = 0.35, BorderSizePixel = 0}, sidebar)
-make("TextLabel", {Position = UDim2.fromOffset(12, 273), Size = UDim2.new(1, -24, 0, 110), BackgroundTransparency = 1, Text = "LUCIFER'S THRALL\n\nFLIGHT • VERIFY • PROTECT\n\nSettings and selected destinations save automatically when executor file support is available.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
+LT.diagnosticsNavButton, LT.diagnosticsNavMark = makeNavButton("   ◈   DIAGNOSTICS", 254, CONFIG.LAST_PAGE == "diagnostics")
+make("Frame", {Position = UDim2.fromOffset(12, 296), Size = UDim2.new(1, -24, 0, 1), BackgroundColor3 = C.stroke, BackgroundTransparency = 0.35, BorderSizePixel = 0}, sidebar)
+make("TextLabel", {Position = UDim2.fromOffset(12, 308), Size = UDim2.new(1, -24, 0, 110), BackgroundTransparency = 1, Text = "LUCIFER'S THRALL\n\nFLIGHT • VERIFY • PROTECT\n\nSettings and selected destinations save automatically when executor file support is available.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, sidebar)
 
 local rightPane = make("Frame", {Name = "RightPane", Position = UDim2.fromOffset(180, 52), Size = UDim2.new(1, -188, 1, -60), BackgroundTransparency = 1}, win)
 LT.homePageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "CONTROL CENTER", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, rightPane)
@@ -699,6 +735,12 @@ LT.equipmentContent = make("ScrollingFrame", {Name = "EquipmentVerificationConte
 make("UIListLayout", {Padding = UDim.new(0, 9), SortOrder = Enum.SortOrder.LayoutOrder}, LT.equipmentContent)
 make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, LT.equipmentContent)
 
+LT.diagnosticsPageTitle = make("TextLabel", {Position = UDim2.fromOffset(0, 0), Size = UDim2.new(1, 0, 0, 24), BackgroundTransparency = 1, Text = "DIAGNOSTICS & SYSTEM HEALTH", TextColor3 = C.text, TextSize = 18, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+LT.diagnosticsPageSubtitle = make("TextLabel", {Position = UDim2.fromOffset(0, 23), Size = UDim2.new(1, 0, 0, 14), BackgroundTransparency = 1, Text = "Live checks • event history • global movement pause", TextColor3 = C.sub, TextSize = 9, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, Visible = false}, rightPane)
+LT.diagnosticsContent = make("ScrollingFrame", {Name = "DiagnosticsPageContent", Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = C.accent, CanvasSize = UDim2.fromOffset(0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y, Visible = false}, rightPane)
+make("UIListLayout", {Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder}, LT.diagnosticsContent)
+make("UIPadding", {PaddingLeft = UDim.new(0, 2), PaddingRight = UDim.new(0, 5), PaddingBottom = UDim.new(0, 12)}, LT.diagnosticsContent)
+
 LT.equipmentSummaryCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, LT.equipmentContent)
 round(LT.equipmentSummaryCard, 14); border(LT.equipmentSummaryCard, C.accent, 1.1, 0.3)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "LATEST VERIFICATION", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, LT.equipmentSummaryCard)
@@ -733,8 +775,65 @@ LT.setEquipmentDashboard = function(category, target, result, toolResult, weight
     if LT.refreshDashboard then LT.refreshDashboard() end
 end
 
+do -- Diagnostics UI: global pause, live health status, and retained event history.
+    local pauseCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 86), BackgroundColor3 = C.card, BackgroundTransparency = 0.12, BorderSizePixel = 0}, LT.diagnosticsContent)
+    round(pauseCard, 13); border(pauseCard, C.accent, 1.1, 0.3)
+    make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -130, 0, 17), BackgroundTransparency = 1, Text = "GLOBAL SAFETY PAUSE", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, pauseCard)
+    make("TextLabel", {Position = UDim2.fromOffset(13, 30), Size = UDim2.new(1, -132, 0, 45), BackgroundTransparency = 1, Text = "Stops movement, releases simulated keys, restores temporary collisions, and pauses Auto Hop, Auto Rejoin, and automatic Invisibility requests. An already-started Roblox transfer cannot be cancelled locally.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, pauseCard)
+    LT.globalPauseButton = make("TextButton", {AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, -13, 0.5, 0), Size = UDim2.fromOffset(108, 34), BackgroundColor3 = LT.safetyPaused and C.pillOn or C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = LT.safetyPaused and "PAUSED" or "PAUSE ALL", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBlack}, pauseCard)
+    round(LT.globalPauseButton, 8)
+    LT.globalPauseButton.Activated:Connect(function()
+        if LT.setGlobalSafetyPause then LT.setGlobalSafetyPause(not LT.safetyPaused) end
+    end)
+
+    local healthCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 226), BackgroundColor3 = C.card, BackgroundTransparency = 0.14, BorderSizePixel = 0}, LT.diagnosticsContent)
+    round(healthCard, 13); border(healthCard)
+    make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -120, 0, 17), BackgroundTransparency = 1, Text = "SYSTEM HEALTH MONITOR", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, healthCard)
+    LT.healthOverallLabel = make("TextLabel", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 9), Size = UDim2.fromOffset(90, 16), BackgroundTransparency = 1, Text = "CHECKING", TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Right}, healthCard)
+    LT.healthRows = {}
+    local healthNames = {"Character", "Movement", "Flight Input", "Player Safety", "Transfer", "Equipment", "Return Position", "Config Save"}
+    for index, name in ipairs(healthNames) do
+        local rowY = 32 + (index - 1) * 20
+        local nameLabel = make("TextLabel", {Position = UDim2.fromOffset(13, rowY), Size = UDim2.new(0.34, -8, 0, 16), BackgroundTransparency = 1, Text = name, TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, healthCard)
+        local valueLabel = make("TextLabel", {Position = UDim2.new(0.34, 0, 0, rowY), Size = UDim2.new(0.66, -13, 0, 16), BackgroundTransparency = 1, Text = "Waiting for first health scan...", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Right, TextTruncate = Enum.TextTruncate.AtEnd}, healthCard)
+        LT.healthRows[name] = valueLabel
+    end
+    LT.healthRefreshButton = make("TextButton", {AnchorPoint = Vector2.new(1, 1), Position = UDim2.new(1, -13, 1, -7), Size = UDim2.fromOffset(82, 19), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "REFRESH", TextColor3 = C.accent, TextSize = 7, Font = Enum.Font.GothamBlack}, healthCard)
+    round(LT.healthRefreshButton, 6)
+    LT.healthRefreshButton.Activated:Connect(function()
+        if LT.updateSystemHealth then LT.updateSystemHealth(true) end
+    end)
+
+    local logCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 150), BackgroundColor3 = C.card, BackgroundTransparency = 0.14, BorderSizePixel = 0}, LT.diagnosticsContent)
+    round(logCard, 13); border(logCard)
+    make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 17), BackgroundTransparency = 1, Text = "RECENT DIAGNOSTIC EVENTS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, logCard)
+    LT.diagnosticLogLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 31), Size = UDim2.new(1, -26, 1, -39), BackgroundTransparency = 1, Text = "No diagnostic events yet.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Code, TextWrapped = false, TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, logCard)
+
+    LT.refreshDiagnostics = function()
+        if LT.diagnosticLogLabel and LT.diagnosticLogLabel.Parent then
+            LT.diagnosticLogLabel.Text = #LT.diagnosticHistory > 0 and table.concat(LT.diagnosticHistory, "\n") or "No diagnostic events yet."
+        end
+        if LT.globalPauseButton and LT.globalPauseButton.Parent then
+            LT.globalPauseButton.Text = LT.safetyPaused and "RESUME SYSTEM" or "PAUSE ALL"
+            LT.globalPauseButton.BackgroundColor3 = LT.safetyPaused and C.pillOn or C.btnIdle
+        end
+        if LT.healthOverallLabel and LT.healthOverallLabel.Parent then
+            LT.healthOverallLabel.Text = tostring(LT.healthState.Overall or "CHECKING")
+            LT.healthOverallLabel.TextColor3 = LT.healthState.Overall == "HEALTHY" and Color3.fromRGB(120, 220, 155)
+                or (LT.healthState.Overall == "WARNING" and Color3.fromRGB(255, 190, 110) or C.accent)
+        end
+        for name, label in pairs(LT.healthRows or {}) do
+            if label and label.Parent then
+                local record = LT.healthState.Items[name]
+                label.Text = record and tostring(record.Value) or "Checking..."
+                label.TextColor3 = record and record.Color or C.sub
+            end
+        end
+    end
+end
+
 local function switchPage(pageName)
-    local allowed = {home = true, nearby = true, trainingAreas = true, npcs = true, equipment = true, weights = true}
+    local allowed = {home = true, nearby = true, trainingAreas = true, npcs = true, equipment = true, weights = true, diagnostics = true}
     if not allowed[pageName] then pageName = "home" end
     CONFIG.LAST_PAGE = pageName
     local showHome = pageName == "home"
@@ -743,6 +842,7 @@ local function switchPage(pageName)
     local showNPCs = pageName == "npcs"
     local showEquipment = pageName == "equipment"
     local showWeights = pageName == "weights"
+    local showDiagnostics = pageName == "diagnostics"
 
     LT.homePageTitle.Visible, LT.homePageSubtitle.Visible, LT.homeContent.Visible = showHome, showHome, showHome
     nearbyPageTitle.Visible = showNearby
@@ -760,6 +860,9 @@ local function switchPage(pageName)
     weightsPageTitle.Visible = showWeights
     weightsPageSubtitle.Visible = showWeights
     weightsContent.Visible = showWeights
+    LT.diagnosticsPageTitle.Visible = showDiagnostics
+    LT.diagnosticsPageSubtitle.Visible = showDiagnostics
+    LT.diagnosticsContent.Visible = showDiagnostics
 
     local navState = {
         {LT.homeNavButton, LT.homeNavMark, showHome},
@@ -768,6 +871,7 @@ local function switchPage(pageName)
         {npcsNavButton, npcsNavMark, showNPCs},
         {LT.equipmentNavButton, LT.equipmentNavMark, showEquipment},
         {weightsNavButton, weightsNavMark, showWeights},
+        {LT.diagnosticsNavButton, LT.diagnosticsNavMark, showDiagnostics},
     }
     for _, item in ipairs(navState) do
         item[1].BackgroundColor3 = item[3] and C.navActive or C.navIdle
@@ -783,6 +887,7 @@ track(trainingAreasNavButton.Activated:Connect(function() switchPage("trainingAr
 track(npcsNavButton.Activated:Connect(function() switchPage("npcs") end))
 track(LT.equipmentNavButton.Activated:Connect(function() switchPage("equipment") end))
 track(weightsNavButton.Activated:Connect(function() switchPage("weights") end))
+track(LT.diagnosticsNavButton.Activated:Connect(function() switchPage("diagnostics") end))
 
 local statusCard = make("Frame", {LayoutOrder = 0, Size = UDim2.new(1, 0, 0, 78), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, content)
 round(statusCard, 14)
@@ -1607,22 +1712,6 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
 end
 
 local function equipTrainingToolsAfterArrival(area, character, movementSerial)
-    local guard = LT.trainingAreaGuard
-    local equipmentGuardToken = nil
-    -- Prevent the stay-at-area monitor from starting a new flight while hotbar/weight
-    -- verification is still applying. Token ownership protects overlapping checks;
-    -- if an unexpected error occurs, the 15-second lease expires automatically.
-    if guard and area and area.Group then
-        guard.EquipmentBusySerial = (guard.EquipmentBusySerial or 0) + 1
-        equipmentGuardToken = guard.EquipmentBusySerial
-        guard.EquipmentBusyUntil = os.clock() + 15
-    end
-    local function finishEquipment(ok, message)
-        if guard and equipmentGuardToken and guard.EquipmentBusySerial == equipmentGuardToken then
-            guard.EquipmentBusyUntil = nil
-        end
-        return ok, message
-    end
     if not area or not area.Group then
         local destinationKind = area and area.Name == "Previous Position" and "RETURN" or "NPC"
         local detail = destinationKind == "RETURN"
@@ -1631,34 +1720,55 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
         LT.setEquipmentDashboard(destinationKind, area and area.Name or (destinationKind .. " destination"), "NOT APPLICABLE", "No training tool required", "No training weight applied", detail, C.sub)
         return true, destinationKind .. " destination: no training tool or weight applied."
     end
-    LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
-    local group = area.Group
-    if group ~= "FS" and group ~= "BT" and group ~= "PSY" and group ~= "MS" and group ~= "JF" then
-        return finishEquipment(true, "No training equipment mapping for " .. tostring(group) .. ".")
+
+    local lockOwner = "arrival:" .. tostring(area.Name)
+    local lockToken = LT.acquireEquipmentLock(lockOwner)
+    if not lockToken then
+        return false, "Equipment is busy with " .. tostring(LT.EquipmentLock.Owner) .. "; this verification was not started."
     end
-    equipmentApplySerial += 1
-    local equipmentSerial = equipmentApplySerial
-    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
-        return finishEquipment(false, "Equipment check cancelled because the character or movement changed.")
+    local guard = LT.trainingAreaGuard
+    local equipmentGuardToken = nil
+    if guard then
+        guard.EquipmentBusySerial = (guard.EquipmentBusySerial or 0) + 1
+        equipmentGuardToken = guard.EquipmentBusySerial
+        guard.EquipmentBusyUntil = os.clock() + 20
     end
-    -- Apply optional weight support first because FS/BT weight requests may temporarily
-    -- equip their weight-specific Tools. Then put the normal training Tool back in hand
-    -- so the selected stat's verified training Tool is the final equipped Tool.
-    local okWeight, weightMessage = applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
-    local okTool, toolMessage = equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, okWeight)
-    local combined = toolMessage .. " " .. weightMessage
-    local okFinal = okTool and okWeight
-    local weightTextLower = string.lower(tostring(weightMessage))
-    local weightUnconfirmed = string.find(weightTextLower, "request sent", 1, true) ~= nil
-        or string.find(weightTextLower, "already requested", 1, true) ~= nil
-    local finalStatus = not okFinal and "CHECK FAILED"
-        or (weightUnconfirmed and "LOCAL TOOLS CHECKED • WEIGHT UNCONFIRMED" or "LOCAL CHECK PASSED")
-    LT.setEquipmentDashboard(area.Group, area.Name, finalStatus, toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
-    if not okTool then
-        return finishEquipment(false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage))
+
+    local okCall, resultOk, resultMessage = xpcall(function()
+        LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
+        local group = area.Group
+        if group ~= "FS" and group ~= "BT" and group ~= "PSY" and group ~= "MS" and group ~= "JF" then
+            return true, "No training equipment mapping for " .. tostring(group) .. "."
+        end
+        equipmentApplySerial += 1
+        local equipmentSerial = equipmentApplySerial
+        if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+            return false, "Equipment check cancelled because the character or movement changed."
+        end
+        local okWeight, weightMessage = applyWeightSupportForArea(area, character, movementSerial, equipmentSerial)
+        local okTool, toolMessage = equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, okWeight)
+        local combined = toolMessage .. " " .. weightMessage
+        local okFinal = okTool and okWeight
+        local weightTextLower = string.lower(tostring(weightMessage))
+        local weightUnconfirmed = string.find(weightTextLower, "request sent", 1, true) ~= nil
+            or string.find(weightTextLower, "already requested", 1, true) ~= nil
+        local finalStatus = not okFinal and "CHECK FAILED"
+            or (weightUnconfirmed and "LOCAL TOOLS CHECKED • WEIGHT UNCONFIRMED" or "LOCAL CHECK PASSED")
+        LT.setEquipmentDashboard(area.Group, area.Name, finalStatus, toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
+        if not okTool then return false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage) end
+        if not okWeight then return false, toolMessage .. " Weight: " .. weightMessage end
+        return true, combined
+    end, debug.traceback)
+
+    if guard and equipmentGuardToken and guard.EquipmentBusySerial == equipmentGuardToken then
+        guard.EquipmentBusyUntil = nil
     end
-    if not okWeight then return finishEquipment(false, toolMessage .. " Weight: " .. weightMessage) end
-    return finishEquipment(true, combined)
+    LT.releaseEquipmentLock(lockOwner, lockToken)
+    if not okCall then
+        LT.healthState.LastEquipmentError = tostring(resultOk)
+        return false, "Equipment transaction stopped safely: " .. tostring(resultOk)
+    end
+    return resultOk == true, tostring(resultMessage or "Equipment transaction finished.")
 end
 
 local function removeWeightToolForCategory(category, character)
@@ -1772,9 +1882,117 @@ genv.RYU_NEARBY_STOP_MOVEMENT = function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a new script instance started.", true) end
 end
 
+LT.setGlobalSafetyPause = function(enabled, silent)
+    enabled = enabled == true
+    if LT.safetyPaused == enabled then
+        -- A persisted pause is already active during startup, before this controller
+        -- has taken a runtime snapshot. Seed a resumable snapshot once so a STOP pressed
+        -- while startup-paused can still be preserved when the user releases the pause.
+        if enabled and not LT.safetyPauseSnapshot then
+            LT.safetyPauseSnapshot = {
+                TrainingPaused = false,
+                ManualPaused = false,
+                NpcPaused = false,
+                RejoinPending = false,
+            }
+        end
+        if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+        return true
+    end
+    local guard = LT.trainingAreaGuard
+    if enabled then
+        LT.safetyPauseSnapshot = {
+            TrainingPaused = guard and guard.Paused == true or false,
+            ManualPaused = guard and guard.ManualPaused == true or false,
+            NpcPaused = LT.npcAutoManualPaused == true,
+            RejoinPending = Rejoin ~= nil and not Rejoin.RetryExhausted
+                and (Rejoin.Requested == true or Rejoin.Running == true) or false,
+            RejoinReason = Rejoin and Rejoin.Reason or nil,
+        }
+        LT.safetyPaused = true
+        CONFIG.GLOBAL_SAFETY_PAUSED = true
+        if guard then
+            guard.Paused = true
+            guard.OutsideSince = nil
+        end
+        autoTweenRequestSerial += 1
+        LT.autoTweenNpcRequestSerial += 1
+        if LT.nearbyDetection and type(LT.nearbyDetection.PendingEntries) == "table" then
+            table.clear(LT.nearbyDetection.PendingEntries)
+        end
+        local returnWasActive = ManualTweenState.TargetType == "RETURN"
+            or ReturnState.Restoring == true or ReturnState.Tween ~= nil
+        if returnWasActive then
+            ReturnState.CancelRequested = true
+            ReturnState.Restoring = false
+            if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
+            ReturnState.Tween = nil
+        end
+        if stopSelectedAreaTween then stopSelectedAreaTween("Global Safety Pause: movement stopped and controls released.", true) end
+        LT.restoreTemporaryMovementNoclip("Global Safety Pause")
+        releaseNaturalFlightControls(true)
+        -- Auto Invisibility is also a server RemoteEvent request. Keep its setting,
+        -- but invalidate the worker until the global pause is released.
+        if Invis then Invis.Worker += 1 end
+        if Hop and Hop.Busy and not LT.TransferLock.InFlight then
+            Hop.Serial += 1
+            Hop.Busy = false
+            autoExecQueued = false
+            LT.releaseTransferLock("hop", Hop.TransferToken)
+            Hop.TransferToken = nil
+        end
+        if Rejoin then
+            Rejoin.Requested = false
+            if Rejoin.TransferToken and LT.TransferLock.Owner == "rejoin" and not LT.TransferLock.InFlight then
+                LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+                Rejoin.TransferToken = nil
+            end
+        end
+        if not silent then pushLog("GLOBAL SAFETY PAUSE enabled: movement stopped, simulated keys released, temporary collisions restored, and automatic actions paused.") end
+    else
+        LT.safetyPaused = false
+        CONFIG.GLOBAL_SAFETY_PAUSED = false
+        local pauseSnapshot = LT.safetyPauseSnapshot or {}
+        if guard then
+            guard.Paused = pauseSnapshot.TrainingPaused == true
+            guard.ManualPaused = pauseSnapshot.ManualPaused == true
+            guard.OutsideSince = nil
+        end
+        LT.npcAutoManualPaused = pauseSnapshot.NpcPaused == true
+        if not silent then pushLog("Global Safety Pause released. Automatic features may run again according to their individual toggles.") end
+        local trainingGuardAllowsResume = not guard or (guard.Paused ~= true and guard.ManualPaused ~= true)
+        if trainingGuardAllowsResume and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and selectedTrainingArea
+            and requestAutoTweenTrainingArea then
+            requestAutoTweenTrainingArea(selectedTrainingArea, "resumed after Global Safety Pause")
+        elseif CONFIG.AUTO_TWEEN_NPC_ON_JOIN and not LT.npcAutoManualPaused
+            and LT.requestAutoTweenNpc and LT.selectedNpcSpot then
+            LT.requestAutoTweenNpc(LT.selectedNpcSpot, "resumed after Global Safety Pause")
+        end
+        if pauseSnapshot.RejoinPending and CONFIG.AUTO_REJOIN and Rejoin and not Rejoin.RetryExhausted then
+            Rejoin.Reason = pauseSnapshot.RejoinReason or Rejoin.Reason or "resumed after Global Safety Pause"
+            Rejoin.Requested = true
+            if not Rejoin.Running and requestRejoin then
+                requestRejoin(Rejoin.Reason)
+            end
+        end
+        if CONFIG.AUTO_INVISIBLE and Invis and Invis.On and startInvisibleWorker then
+            startInvisibleWorker()
+        end
+        LT.safetyPauseSnapshot = nil
+    end
+    saveConfig()
+    if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+    return true
+end
+
 startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targetType)
     local statusTarget = requestedStatusLabel or tweenStatusLabel
     if not statusTarget or not statusTarget.Parent then return false end
+    if LT.safetyPaused then
+        statusTarget.Text = "Global Safety Pause is ON. Resume the system before moving."
+        statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
     if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then
         statusTarget.Text = "Cannot start: invalid selected destination."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
@@ -2059,10 +2277,19 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
             local fallingSince = nil
             local flightRecoveryCount = 0
             local lastFlightRecoveryAt = 0
+            local unstableSince = nil
+            local unstableRecoveryCount = 0
+            local lastUnstableRecoveryAt = 0
             local groundedSince = nil
             local noclipPulseCount = 0
             local lastNoclipAt = 0
             local noclipPulseDuration = 1.7
+            local lastPlayerSafetyCheckAt = 0
+            local playerSafetyPausedSince = nil
+            local playerSafetyClearSince = nil
+            local playerSafetyName = nil
+            local playerSafetyRadius = 26
+            local playerSafetyMaxPause = 20
 
             while characterStillValid() do
                 if os.clock() - startedAt > hardTimeout then
@@ -2070,8 +2297,60 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 end
 
                 local now = os.clock()
+                if LT.safetyPaused then error("Global Safety Pause was enabled; the active flight was stopped safely.") end
                 if destinationType == "RETURN" and (ReturnState.Cancelled or ReturnState.CancelRequested or not CONFIG.AUTO_RETURN_POSITION) then
                     error("Previous-position return cancelled because its option was turned OFF.")
+                end
+                if now - lastPlayerSafetyCheckAt >= 0.3 then
+                    lastPlayerSafetyCheckAt = now
+                    local playerNear, nearbyName = false, nil
+                    if destinationType == "RETURN" then
+                        playerNear, nearbyName = LT.isPlayerNearRoute(root.Position, 80)
+                    elseif LT.isPlayerNearRouteSegment then
+                        playerNear, nearbyName = LT.isPlayerNearRouteSegment(root.Position, flightTargetPosition, playerSafetyRadius)
+                    end
+                    if playerNear then
+                        if not playerSafetyPausedSince then
+                            playerSafetyPausedSince = now
+                            playerSafetyClearSince = nil
+                            playerSafetyName = nearbyName or "another player"
+                            forceReleaseNaturalFlightKey("W")
+                            LT.restoreTemporaryMovementNoclip("player entered the movement safety radius")
+                            statusTarget.Text = "PLAYER SAFETY PAUSE • " .. tostring(playerSafetyName) .. " is near the route; holding position."
+                            statusTarget.TextColor3 = Color3.fromRGB(255, 190, 110)
+                            pushLog("Flight paused because " .. tostring(playerSafetyName) .. " entered the 3D route safety corridor.")
+                        end
+                        playerSafetyClearSince = nil
+                        lastProgressAt = now
+                        lastInputRefreshAt = now
+                        if now - playerSafetyPausedSince >= playerSafetyMaxPause then
+                            error("Player safety pause exceeded 20 seconds because the route remained crowded. Flight stopped without passing through the player.")
+                        end
+                    elseif playerSafetyPausedSince then
+                        playerSafetyClearSince = playerSafetyClearSince or now
+                        if now - playerSafetyClearSince >= 1.2 then
+                            local replannedOk, replanned, replannedMode, replannedBlocker = pcall(
+                                buildNaturalFlightRoute, character, root, destination, rayParams
+                            )
+                            if not replannedOk or type(replanned) ~= "table" or #replanned == 0
+                                or (CONFIG.SAFE_FLIGHT_MODE == true and replannedMode == "FlightBestEffort") then
+                                error("Player cleared, but no verified safe route could be rebuilt. Flight stopped.")
+                            end
+                            route = replanned
+                            waypointIndex = 1
+                            flightTargetPosition = route[1].Position
+                            bestDistance = (flightTargetPosition - root.Position).Magnitude
+                            bestGoalDistance = (destination - root.Position).Magnitude
+                            lastProgressAt = now
+                            playerSafetyPausedSince = nil
+                            playerSafetyClearSince = nil
+                            playerSafetyName = nil
+                            if not sendNaturalFlightKey("W", true) then error("Could not resume flight after player-safety pause.") end
+                            statusTarget.Text = "PLAYER CLEAR • safe route refreshed • continuing flight."
+                            statusTarget.TextColor3 = C.accent
+                            pushLog("Player safety corridor cleared; Natural Flight rebuilt the route from the live position.")
+                        end
+                    end
                 end
                 if destinationType == "RETURN" and LT.isPlayerNearRoute
                     and LT.isPlayerNearRoute(root.Position, 80) then
@@ -2085,16 +2364,31 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
 
                 -- Detect a lost flight state while travelling. A sustained downward fall
                 -- without a flight controller gets at most two controlled double-Space
-                -- recovery attempts; unstable Ragdoll/FallingDown states are recovered once.
+                -- recovery attempts; unstable Ragdoll/FallingDown states get at most three throttled
+                -- GetUp attempts and a 10-second overall recovery timeout.
                 if now - lastFlightCheckAt >= 0.45 then
                     lastFlightCheckAt = now
                     local motionCondition = readFlightCondition()
                     if motionCondition == "Unstable" then
                         LT.restoreTemporaryMovementNoclip("character entered an unstable humanoid state")
-                        statusTarget.Text = "UNSTABLE MOVEMENT STATE • trying GetUp recovery..."
-                        pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                        unstableSince = unstableSince or now
+                        if now - unstableSince >= 10 then
+                            error("Character remained in FallingDown/Ragdoll for 10 seconds. Movement stopped safely.")
+                        end
+                        if unstableRecoveryCount >= 3 then
+                            error("Character did not recover after three throttled GetUp attempts. Movement stopped safely.")
+                        end
+                        if now - lastUnstableRecoveryAt >= 2.5 then
+                            unstableRecoveryCount += 1
+                            lastUnstableRecoveryAt = now
+                            statusTarget.Text = "UNSTABLE MOVEMENT STATE • GetUp recovery " .. tostring(unstableRecoveryCount) .. "/3..."
+                            pcall(function() humanoid:ChangeState(Enum.HumanoidStateType.GettingUp) end)
+                        end
                         task.wait(0.1)
                     elseif motionCondition == "Falling" then
+                        unstableSince = nil
+                        unstableRecoveryCount = 0
+                        lastUnstableRecoveryAt = 0
                         groundedSince = nil
                         fallingSince = fallingSince or now
                         if now - fallingSince >= 1.25 and now - lastFlightRecoveryAt >= 2.5 then
@@ -2115,7 +2409,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                             if recoveredCondition == "Flying" or recoveredCondition == "Airborne" then
                                 fallingSince = nil
                                 lastProgressAt = os.clock()
-                                if not sendNaturalFlightKey("W", true) then error("Could not resume forward flight after falling recovery.") end
+                                if not playerSafetyPausedSince then
+                                    if not sendNaturalFlightKey("W", true) then error("Could not resume forward flight after falling recovery.") end
+                                end
                                 pushLog("Falling detected; flight control was re-engaged.")
                             else
                                 fallingSince = os.clock() - 0.5
@@ -2142,13 +2438,18 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                             if recoveredCondition == "Flying" or recoveredCondition == "Airborne" then
                                 groundedSince = nil
                                 lastProgressAt = os.clock()
-                                if not sendNaturalFlightKey("W", true) then error("Could not resume flight after landing recovery.") end
+                                if not playerSafetyPausedSince then
+                                    if not sendNaturalFlightKey("W", true) then error("Could not resume flight after landing recovery.") end
+                                end
                                 pushLog("Unexpected landing detected; flight controls were re-engaged.")
                             else
                                 groundedSince = os.clock() - 0.5
                             end
                         end
                     else
+                        unstableSince = nil
+                        unstableRecoveryCount = 0
+                        lastUnstableRecoveryAt = 0
                         fallingSince = nil
                         groundedSince = nil
                     end
@@ -2178,7 +2479,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 -- Rebuild from the live position whenever progress stalls. Accept every
                 -- returned route mode (direct, detour, or best-effort), never keep following
                 -- a stale waypoint just because the planner couldn't label a detour.
-                if os.clock() - lastProgressAt >= 4.5 and os.clock() - lastReplanAt >= 2.2 then
+                if not playerSafetyPausedSince and os.clock() - lastProgressAt >= 4.5 and os.clock() - lastReplanAt >= 2.2 then
                     lastReplanAt = os.clock()
                     stallRecoveryCount += 1
                     local replanOk, replannedRoute, replanMode, replanBlocker = pcall(
@@ -2242,7 +2543,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
 
                 -- Some games/executors drop a held key after focus/input transitions.
                 -- Refresh W periodically; this does not send additional Space presses.
-                if os.clock() - lastInputRefreshAt >= 8.0 then
+                if not playerSafetyPausedSince and os.clock() - lastInputRefreshAt >= 8.0 then
                     lastInputRefreshAt = os.clock()
                     forceReleaseNaturalFlightKey("W")
                     task.wait(0.05)
@@ -2260,9 +2561,13 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 if os.clock() - lastStatusAt >= 2.0 then
                     lastStatusAt = os.clock()
                     local finalDistance = (destination - root.Position).Magnitude
-                    statusTarget.Text = string.format("FLYING • %.0f studs • route %d/%d • %.1f studs/s", finalDistance, waypointIndex, #route, lastSpeedEstimate)
-                    statusTarget.TextColor3 = stallRecoveryCount > 0 and Color3.fromRGB(255, 190, 110) or C.accent
-                    LT.dashboardState.Movement = stallRecoveryCount > 0 and ("Recovering route " .. tostring(stallRecoveryCount)) or "Flying"
+                    if playerSafetyPausedSince then
+                        statusTarget.Text = "PLAYER SAFETY PAUSE • waiting for " .. tostring(playerSafetyName or "nearby player") .. " to clear"
+                    else
+                        statusTarget.Text = string.format("FLYING • %.0f studs • route %d/%d • %.1f studs/s", finalDistance, waypointIndex, #route, lastSpeedEstimate)
+                    end
+                    statusTarget.TextColor3 = playerSafetyPausedSince and Color3.fromRGB(255, 190, 110) or (stallRecoveryCount > 0 and Color3.fromRGB(255, 190, 110) or C.accent)
+                    LT.dashboardState.Movement = playerSafetyPausedSince and "Paused: player near route" or (stallRecoveryCount > 0 and ("Recovering route " .. tostring(stallRecoveryCount)) or "Flying")
                     LT.dashboardState.Target = area.Name
                     LT.dashboardState.Distance = string.format("%.0f studs", finalDistance)
                     LT.dashboardState.Speed = string.format("%.1f studs/s", lastSpeedEstimate)
@@ -2421,17 +2726,55 @@ end
 
 captureReturnPosition = function()
     if not CONFIG.AUTO_RETURN_POSITION then return nil end
-    local root = getRoot(player.Character)
-    if not root or not root:IsA("BasePart") then return nil end
-    local position = root.Position
+    if LT.updateLastSafePosition then pcall(LT.updateLastSafePosition) end
+    local safe = LT.lastSafePosition
+    if type(safe) ~= "table" or safe.PlaceId ~= game.PlaceId
+        or type(safe.CapturedAt) ~= "number" or os.time() - safe.CapturedAt > 180 then
+        return nil
+    end
     return {
-        X = position.X,
-        Y = position.Y,
-        Z = position.Z,
-        PlaceId = game.PlaceId,
-        CapturedAt = os.time(),
+        X = safe.X, Y = safe.Y, Z = safe.Z,
+        PlaceId = safe.PlaceId, CapturedAt = safe.CapturedAt,
+        SafeGround = true,
     }
 end
+
+-- Keep a rolling safe-ground snapshot. It never records positions during flight,
+-- falling, noclip, active movement, death, or when a collidable floor cannot be verified.
+LT.updateLastSafePosition = function()
+    if not player.Character or ManualTweenState.Active or ManualTweenState.Planning
+        or NaturalFlightState.Active or ManualTweenState.NoclipOriginal or ReturnState.Restoring then return false end
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = getRoot(character)
+    if not (humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")
+        and root:IsDescendantOf(workspace) and humanoid.FloorMaterial ~= Enum.Material.Air) then return false end
+    local velocity = root.AssemblyLinearVelocity
+    if velocity.Magnitude > 16 or math.abs(velocity.Y) > 4 then return false end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    params.IgnoreWater = true
+    pcall(function() params.RespectCanCollide = true end)
+    local hit = workspace:Raycast(root.Position + Vector3.new(0, 2, 0), Vector3.new(0, -18, 0), params)
+    if not hit or hit.Material == Enum.Material.Water then return false end
+    local ground = hit.Instance
+    if ground and ground:IsA("BasePart") and not ground.CanCollide then return false end
+    local position = root.Position
+    LT.lastSafePosition = {
+        X = position.X, Y = position.Y, Z = position.Z,
+        PlaceId = game.PlaceId, CapturedAt = os.time(),
+    }
+    return true
+end
+
+task.spawn(function()
+    while isCurrent() and gui.Parent do
+        local okSafe, safeResult = pcall(LT.updateLastSafePosition)
+        if not okSafe then LT.healthState.LastSafeError = tostring(safeResult) end
+        task.wait(1)
+    end
+end)
 
 -- Radius circle: Beam endpoints live on a separate invisible carrier Part in Workspace,
 -- not on the character. Some game invisibility implementations hide character descendants;
@@ -2654,6 +2997,9 @@ local setAutoRejoin
 setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joining and queues this script to reload after teleport (executor support required).", CONFIG.AUTO_REJOIN, function(value)
     CONFIG.AUTO_REJOIN = value == true
     if not CONFIG.AUTO_REJOIN and Rejoin then
+        -- An explicit OFF action resets the exhausted-retry latch. A later ON
+        -- action may then begin a fresh bounded retry sequence.
+        Rejoin.RetryExhausted = false
         Rejoin.Requested = false
         if Rejoin.TransferToken then
             if LT.TransferLock.Owner == "rejoin" and not LT.TransferLock.InFlight then
@@ -2684,12 +3030,16 @@ local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previo
     saveConfig()
 end)
 local setAutoInvisible
-setAutoInvisible = makeToggleRow(safetyCard, 130, "◌", "Auto Invisibility", "Uses the game's Invisibility skill when you are visible. Native T key remains available.", CONFIG.AUTO_INVISIBLE, function(value)
+setAutoInvisible = makeToggleRow(safetyCard, 130, "◌", "Auto Invisibility", "Uses the game's Invisibility skill when you are visible. Pauses while Global Safety Pause is ON.", CONFIG.AUTO_INVISIBLE, function(value)
     CONFIG.AUTO_INVISIBLE = value
     if Invis then
         Invis.On = value
         Invis.Worker += 1 -- stop any previous worker immediately
-        if value and startInvisibleWorker then startInvisibleWorker() end
+        if value and startInvisibleWorker and not LT.safetyPaused then
+            startInvisibleWorker()
+        elseif value and LT.safetyPaused then
+            pushLog("Auto Invisibility saved ON; its requests will resume after Global Safety Pause is released.")
+        end
     end
     saveConfig()
 end)
@@ -2804,6 +3154,11 @@ for index, area in ipairs(TRAINING_AREAS) do
             LT.trainingAreaGuard.LastAttemptAt = nil
             if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then LT.trainingAreaGuard.Paused = false end
         end
+        if LT.safetyPaused and LT.safetyPauseSnapshot then
+            -- Selecting a new training destination is an explicit resume gesture.
+            LT.safetyPauseSnapshot.TrainingPaused = false
+            LT.safetyPauseSnapshot.ManualPaused = false
+        end
         selectedAreaLabel.Text = "Selected: " .. area.Name .. "  •  " .. area.Group
         refreshAreaRows()
         if refreshWeightRows then refreshWeightRows() end
@@ -2849,7 +3204,14 @@ naturalFlightToggleButton.Activated:Connect(function()
     end
 end)
 tweenSelectedButton.Activated:Connect(function()
-    if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and LT.trainingAreaGuard then
+    if LT.safetyPaused then
+        tweenStatusLabel.Text = "Global Safety Pause is ON. Resume the system from DIAGNOSTICS first."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return
+    end
+    if LT.trainingAreaGuard then
+        LT.trainingAreaGuard.ManualPaused = false
+        LT.trainingAreaGuard.ManualPauseReason = nil
         LT.trainingAreaGuard.Paused = false
         LT.trainingAreaGuard.OutsideSince = nil
         LT.trainingAreaGuard.LastAttemptAt = nil
@@ -2862,6 +3224,11 @@ stopSelectedButton.Activated:Connect(function()
     -- stay-at-area monitor pauses until the user re-enables it or selects another area.
     if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and LT.trainingAreaGuard then
         LT.trainingAreaGuard.Paused = true
+        -- Preserve STOP even if the global pause is released afterward.
+        if LT.safetyPaused then
+            LT.safetyPauseSnapshot = LT.safetyPauseSnapshot or {TrainingPaused = false, ManualPaused = false, NpcPaused = false, RejoinPending = false}
+            LT.safetyPauseSnapshot.TrainingPaused = true
+        end
         LT.trainingAreaGuard.OutsideSince = nil
         tweenStatusLabel.Text = "STOPPED • Auto-return paused. Press TWEEN, change area, or toggle OFF/ON to resume."
         tweenStatusLabel.TextColor3 = C.sub
@@ -2870,13 +3237,13 @@ end)
 
 local setAutoTweenTrainingOnJoin, setAutoTweenNpcOnJoin
 requestAutoTweenTrainingArea = function(area, reason)
-    if not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or not area or typeof(area.Position) ~= "Vector3" then return end
+    if LT.safetyPaused or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or not area or typeof(area.Position) ~= "Vector3" then return end
     autoTweenRequestSerial += 1
     local requestId = autoTweenRequestSerial
     task.spawn(function()
         task.wait(0.08)
         if not isCurrent() or not gui.Parent or requestId ~= autoTweenRequestSerial
-            or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or selectedTrainingArea ~= area then
+            or LT.safetyPaused or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or selectedTrainingArea ~= area then
             return
         end
 
@@ -2893,10 +3260,16 @@ requestAutoTweenTrainingArea = function(area, reason)
         end
 
         if requestId ~= autoTweenRequestSerial or not isCurrent() or not gui.Parent
-            or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or selectedTrainingArea ~= area then
+            or LT.safetyPaused or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or selectedTrainingArea ~= area then
             return
         end
         autoTweenJoinPending = false -- this is an in-session request, not a pending join request
+        if LT.trainingAreaGuard then
+            LT.trainingAreaGuard.ManualPaused = false
+            LT.trainingAreaGuard.ManualPauseReason = nil
+            LT.trainingAreaGuard.Paused = false
+            LT.trainingAreaGuard.OutsideSince = nil
+        end
         local started = startSelectedAreaTween(area, tweenStatusLabel, true, "TRAINING")
         if started then
             pushLog("Auto Tween " .. (reason or "enabled") .. ": " .. area.Name .. ".")
@@ -2909,7 +3282,14 @@ end
 setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA", "ON: TWEEN there now, return if you drift away, retarget when you select another area, and resume after rejoin. STOP pauses auto-return; OFF disables it.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
     CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = value
     if value then
-        LT.trainingAreaGuard.Paused = false
+        LT.trainingAreaGuard.Paused = LT.safetyPaused == true
+        LT.trainingAreaGuard.ManualPaused = false
+        LT.trainingAreaGuard.ManualPauseReason = nil
+        if LT.safetyPaused and LT.safetyPauseSnapshot then
+            -- Turning Auto TWEEN ON while globally paused is an explicit request to resume it later.
+            LT.safetyPauseSnapshot.TrainingPaused = false
+            LT.safetyPauseSnapshot.ManualPaused = false
+        end
         LT.trainingAreaGuard.OutsideSince = nil
         LT.trainingAreaGuard.LastTargetName = selectedTrainingArea and selectedTrainingArea.Name or nil
         LT.trainingAreaGuard.LastAttemptAt = nil
@@ -2920,12 +3300,17 @@ setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO 
         end
         if setAutoTweenNpcOnJoin then setAutoTweenNpcOnJoin(false, true) end
         autoTweenJoinPending = false
-        pushLog("Auto Tween ON: moving to selected training area " .. selectedTrainingArea.Name .. " now.")
+        if LT.safetyPaused then
+            pushLog("Auto Tween ON saved; movement will remain paused until Global Safety Pause is released.")
+        else
+            pushLog("Auto Tween ON: moving to selected training area " .. selectedTrainingArea.Name .. " now.")
+        end
         saveConfig() -- persist the destination + ON state before movement begins
-        if requestAutoTweenTrainingArea then requestAutoTweenTrainingArea(selectedTrainingArea, "enabled") end
+        if not LT.safetyPaused and requestAutoTweenTrainingArea then requestAutoTweenTrainingArea(selectedTrainingArea, "enabled") end
     else
         LT.trainingAreaGuard.Paused = false
         LT.trainingAreaGuard.OutsideSince = nil
+        autoTweenJoinPending = false
         autoTweenRequestSerial += 1 -- invalidate any queued retarget request
         if ManualTweenState.Auto then
             stopSelectedAreaTween("Auto Tween turned OFF by user.")
@@ -3030,6 +3415,8 @@ for index, spot in ipairs(NPC_SPOTS) do
     round(rowButton, 7)
     rowButton.Activated:Connect(function()
         LT.selectedNpcSpot = spot
+        LT.npcAutoManualPaused = false
+        if LT.safetyPaused and LT.safetyPauseSnapshot then LT.safetyPauseSnapshot.NpcPaused = false end
         CONFIG.SELECTED_NPC_SPOT = spot.Name
         selectedNpcLabel.Text = "Selected: " .. spot.Name .. "  •  " .. positionText
         refreshNpcRows()
@@ -3056,6 +3443,7 @@ round(npcStopButton, 9)
 npcModeLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 68), Size = UDim2.new(1, -26, 0, 12), BackgroundTransparency = 1, Text = "Shared movement mode: NATURAL FLIGHT ONLY (walking disabled).", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd}, npcControlsCard)
 npcTweenStatusLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 85), Size = UDim2.new(1, -26, 0, 30), BackgroundTransparency = 1, Text = "Ready. Select an NPC location, then press TWEEN.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, npcControlsCard)
 npcTweenButton.Activated:Connect(function()
+    LT.npcAutoManualPaused = false
     if startSelectedAreaTween then
         local destination = LT.selectedNpcSpot.Position + LT.NPC_SPOT_OFFSET
         startSelectedAreaTween({Name = LT.selectedNpcSpot.Name, Position = destination}, npcTweenStatusLabel, false, "NPC")
@@ -3063,16 +3451,24 @@ npcTweenButton.Activated:Connect(function()
 end)
 npcStopButton.Activated:Connect(function()
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.", false, npcTweenStatusLabel) end
+    if CONFIG.AUTO_TWEEN_NPC_ON_JOIN then
+        LT.npcAutoManualPaused = true
+        if LT.safetyPaused then
+            LT.safetyPauseSnapshot = LT.safetyPauseSnapshot or {TrainingPaused = false, ManualPaused = false, NpcPaused = false, RejoinPending = false}
+            LT.safetyPauseSnapshot.NpcPaused = true
+        end
+        npcTweenStatusLabel.Text = "STOPPED • NPC Auto TWEEN paused. Select another NPC or press TWEEN to resume."
+    end
 end)
 
 LT.requestAutoTweenNpc = function(spot, reason)
-    if not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or not spot or typeof(spot.Position) ~= "Vector3" then return end
+    if LT.safetyPaused or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or not spot or typeof(spot.Position) ~= "Vector3" then return end
     LT.autoTweenNpcRequestSerial += 1
     local requestId = LT.autoTweenNpcRequestSerial
     task.spawn(function()
         task.wait(0.08)
         if not isCurrent() or not gui.Parent or requestId ~= LT.autoTweenNpcRequestSerial
-            or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or LT.selectedNpcSpot ~= spot then return end
+            or LT.safetyPaused or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or LT.selectedNpcSpot ~= spot then return end
         if ManualTweenState.Active or ManualTweenState.Planning then
             if ManualTweenState.TargetType == "NPC" and ManualTweenState.TargetName == spot.Name
                 and ManualTweenState.TargetPosition and (ManualTweenState.TargetPosition - (spot.Position + LT.NPC_SPOT_OFFSET)).Magnitude <= 0.1 then
@@ -3085,7 +3481,7 @@ LT.requestAutoTweenNpc = function(spot, reason)
             task.wait(0.12)
         end
         if requestId ~= LT.autoTweenNpcRequestSerial or not isCurrent() or not gui.Parent
-            or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or LT.selectedNpcSpot ~= spot then return end
+            or LT.safetyPaused or not CONFIG.AUTO_TWEEN_NPC_ON_JOIN or LT.selectedNpcSpot ~= spot then return end
         autoTweenJoinPending = false
         local destination = spot.Position + LT.NPC_SPOT_OFFSET
         local started = startSelectedAreaTween({Name = spot.Name, Position = destination}, npcTweenStatusLabel, true, "NPC")
@@ -3100,6 +3496,8 @@ end
 setAutoTweenNpcOnJoin = makeToggleRow(npcControlsCard, 122, "↻", "AUTO TWEEN SELECTED NPC", "ON: immediately TWEEN there, retarget when you select another NPC, and repeat after rejoin. OFF stops automatic travel.", CONFIG.AUTO_TWEEN_NPC_ON_JOIN, function(value)
     CONFIG.AUTO_TWEEN_NPC_ON_JOIN = value
     if value then
+        LT.npcAutoManualPaused = false
+        if LT.safetyPaused and LT.safetyPauseSnapshot then LT.safetyPauseSnapshot.NpcPaused = false end
         CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = false
         autoTweenRequestSerial += 1
         if ManualTweenState.Auto and ManualTweenState.AutoTargetType == "TRAINING" then
@@ -3107,10 +3505,16 @@ setAutoTweenNpcOnJoin = makeToggleRow(npcControlsCard, 122, "↻", "AUTO TWEEN S
         end
         if setAutoTweenTrainingOnJoin then setAutoTweenTrainingOnJoin(false, true) end
         autoTweenJoinPending = false
-        pushLog("NPC Auto TWEEN ON: moving to " .. LT.selectedNpcSpot.Name .. " now.")
+        if LT.safetyPaused then
+            pushLog("NPC Auto TWEEN ON saved; movement will remain paused until Global Safety Pause is released.")
+        else
+            pushLog("NPC Auto TWEEN ON: moving to " .. LT.selectedNpcSpot.Name .. " now.")
+        end
         saveConfig()
-        if LT.requestAutoTweenNpc then LT.requestAutoTweenNpc(LT.selectedNpcSpot, "enabled") end
+        if not LT.safetyPaused and LT.requestAutoTweenNpc then LT.requestAutoTweenNpc(LT.selectedNpcSpot, "enabled") end
     else
+        LT.npcAutoManualPaused = false
+        autoTweenJoinPending = false
         LT.autoTweenNpcRequestSerial += 1
         if ManualTweenState.Auto and ManualTweenState.AutoTargetType == "NPC" then
             stopSelectedAreaTween("NPC Auto TWEEN turned OFF by user.")
@@ -3185,25 +3589,43 @@ local function applyWeightToCurrentAreaIfReady(category)
         return
     end
     task.spawn(function()
-        local ok, message
-        if CONFIG[WEIGHT_RULES[category].EnabledKey] then
-            local weightOk, weightMessage = applyWeightSupportForArea(selected, character)
-            local toolOk, toolMessage = equipFinalTrainingToolForArea(selected, character, nil, nil, weightOk)
-            ok = weightOk and toolOk
-            message = tostring(toolMessage) .. " " .. tostring(weightMessage)
-        else
-            ok, message = removeWeightToolForCategory(category, character)
-            appliedWeightState[category] = nil
-            -- Restore the normal hotbar tool after turning off a tool-backed weight.
-            if ok then
-                local toolOk, toolMessage = equipBaseTrainingTool(category, character)
-                message = message .. " " .. toolMessage
-                if not toolOk then ok = false end
-            end
-            if category == "MS" or category == "JF" or category == "PSY" then
-                message = message .. " The source has no verified Leg Weight off-request; remove Leg Weight in the game's Weight menu if it remains active."
-            end
+        local lockOwner = "weight-settings:" .. tostring(category)
+        local lockToken = LT.acquireEquipmentLock(lockOwner)
+        if not lockToken then
+            local busyMessage = "Equipment is busy with " .. tostring(LT.EquipmentLock.Owner) .. "; saved changes will not overlap."
+            if weightsStatusLabel and weightsStatusLabel.Parent then weightsStatusLabel.Text = busyMessage end
+            return
         end
+        equipmentApplySerial += 1
+        local equipmentSerial = equipmentApplySerial
+        if LT.trainingAreaGuard then
+            LT.trainingAreaGuard.EquipmentBusySerial += 1
+            LT.trainingAreaGuard.EquipmentBusyUntil = os.clock() + 20
+        end
+        local okRun, ok, message = xpcall(function()
+            if not equipmentFlowValid(character, nil, equipmentSerial) then return false, "Weight operation cancelled because the character changed." end
+            if CONFIG[WEIGHT_RULES[category].EnabledKey] then
+                local weightOk, weightMessage = applyWeightSupportForArea(selected, character, nil, equipmentSerial)
+                local toolOk, toolMessage = equipFinalTrainingToolForArea(selected, character, nil, equipmentSerial, weightOk)
+                return weightOk and toolOk, tostring(toolMessage) .. " " .. tostring(weightMessage)
+            end
+            local removeOk, removeMessage = removeWeightToolForCategory(category, character)
+            if not removeOk then return false, removeMessage end
+            if not equipmentFlowValid(character, nil, equipmentSerial) or selectedTrainingArea ~= selected then
+                return false, "Weight removal cancelled because the character or selected training area changed."
+            end
+            appliedWeightState[category] = nil
+            local toolOk, toolMessage = equipBaseTrainingTool(category, character)
+            local messageText = tostring(removeMessage) .. " " .. tostring(toolMessage)
+            if category == "MS" or category == "JF" or category == "PSY" then
+                messageText ..= " The source has no verified Leg Weight off-request; remove Leg Weight in the game's Weight menu if it remains active."
+            end
+            return toolOk, messageText
+        end, debug.traceback)
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.EquipmentBusyUntil = nil end
+        LT.releaseEquipmentLock(lockOwner, lockToken)
+        if not okRun then ok, message = false, "Weight operation stopped safely: " .. tostring(ok) end
+        if player.Character ~= character then return end
         if weightsStatusLabel and weightsStatusLabel.Parent then
             weightsStatusLabel.Text = (ok and "Weight status: " or "Weight status warning: ") .. tostring(message)
             weightsStatusLabel.TextColor3 = ok and C.sub or Color3.fromRGB(255, 170, 90)
@@ -3377,12 +3799,16 @@ local function pickOtherServer()
     if fallback and #fallback > 0 then return fallback[math.random(1, #fallback)] end
     return nil
 end
-Rejoin = {Running = false, Requested = false, Reason = "connection lost", TransferToken = nil}
+Rejoin = {Running = false, Requested = false, Reason = "connection lost", TransferToken = nil, RetryExhausted = false}
 local requestRejoin
-local function hopFailed(reason, serial)
+local function hopFailed(reason, serial, transferToken)
     if not Hop.Busy or (serial and serial ~= Hop.Serial) then return end
+    transferToken = transferToken or Hop.TransferToken
+    if not transferToken or Hop.TransferToken ~= transferToken
+        or LT.TransferLock.Owner ~= "hop" or LT.TransferLock.Generation ~= transferToken then return end
     autoExecQueued = false
     Hop.Busy = false
+    LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
     LT.releaseTransferLock("hop", Hop.TransferToken)
     Hop.TransferToken = nil
     -- Keep the original attempt time so failed attempts also respect the full cooldown.
@@ -3390,7 +3816,7 @@ local function hopFailed(reason, serial)
     if CONFIG.AUTO_REJOIN and requestRejoin then task.delay(2, function() requestRejoin("nearby hop failed") end) end
 end
 local function doHop(reason)
-    if not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or ManualTweenState.Planning
+    if LT.safetyPaused or not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or ManualTweenState.Planning
         or Hop.Busy or (Rejoin and (Rejoin.Running or Rejoin.Requested))
         or LT.isTransferBusy() or (os.clock() - Hop.LastAt) < (Hop.Cooldown or 10) then
         return false
@@ -3406,6 +3832,9 @@ local function doHop(reason)
     if CONFIG.AUTO_RETURN_POSITION and captureReturnPosition then
         local okCapture, captured = pcall(captureReturnPosition)
         if okCapture then returnSnapshot = captured end
+        if not returnSnapshot then
+            pushLog("Auto Return Position is ON, but no recent grounded safe position is verified; this hop will not save an unsafe airborne location.")
+        end
     end
     pushLog("Nearby player detected: " .. tostring(reason) .. ". Selecting another server...")
     task.delay(45, function()
@@ -3431,7 +3860,8 @@ end
 
 -- Auto Rejoin and Auto Hop share one exclusive transfer lock.
 requestRejoin = function(reason)
-    if not isCurrent() or not CONFIG.AUTO_REJOIN then return end
+    if LT.safetyPaused or not isCurrent() or not CONFIG.AUTO_REJOIN
+        or (Rejoin and Rejoin.RetryExhausted == true) then return end
     -- Ignore duplicate disconnect/teleport notifications while this rejoin worker
     -- already owns a live transfer or has a retry queued. This prevents an extra
     -- retry from being appended to a transfer that is already underway.
@@ -3449,9 +3879,13 @@ requestRejoin = function(reason)
     Rejoin.Running = true
     task.spawn(function()
         local attempt = 0
+        local maxAttempts = 6
         local delays = {3, 6, 12, 20, 30}
         while isCurrent() and CONFIG.AUTO_REJOIN do
-            if Hop.Busy or (LT.TransferLock.Owner ~= nil and LT.TransferLock.Owner ~= "rejoin") then
+            if LT.safetyPaused and not LT.TransferLock.InFlight then
+                Rejoin.Requested = false
+                task.wait(0.5)
+            elseif Hop.Busy or (LT.TransferLock.Owner ~= nil and LT.TransferLock.Owner ~= "rejoin") then
                 task.wait(1)
             elseif Rejoin.Requested then
                 local transferToken = LT.acquireTransferLock("rejoin")
@@ -3466,6 +3900,7 @@ requestRejoin = function(reason)
                     queueAutoExecute("auto rejoin")
                     local okTeleport, err = pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
                     if not okTeleport then
+                        LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
                         LT.releaseTransferLock("rejoin", transferToken)
                         if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
                         Rejoin.Requested = true
@@ -3475,6 +3910,7 @@ requestRejoin = function(reason)
                             if isCurrent() and LT.TransferLock.Owner == "rejoin"
                                 and LT.TransferLock.Generation == transferToken
                                 and tostring(game.JobId or "") == originJob then
+                                LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
                                 LT.releaseTransferLock("rejoin", transferToken)
                                 if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
                                 if CONFIG.AUTO_REJOIN then
@@ -3499,6 +3935,7 @@ requestRejoin = function(reason)
                         if tostring(game.JobId or "") == originJob and elapsed >= 45 then
                             -- Timeout means this attempt did not complete; clear the lock even
                             -- if Roblox had emitted Started but never changed servers.
+                            LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
                             LT.releaseTransferLock("rejoin", transferToken)
                             if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
                             if isCurrent() and CONFIG.AUTO_REJOIN then
@@ -3513,9 +3950,16 @@ requestRejoin = function(reason)
                         end
                     end
                     if Rejoin.Requested then
+                        if attempt >= maxAttempts then
+                            Rejoin.Requested = false
+                            Rejoin.RetryExhausted = true
+                            Rejoin.Reason = "retry limit reached"
+                            pushLog("Auto Rejoin stopped after " .. tostring(maxAttempts) .. " unsuccessful attempts. Toggle Auto Rejoin OFF/ON before starting another retry sequence.")
+                            break
+                        end
                         local waitSeconds = delays[math.min(attempt, #delays)]
                         for _ = 1, waitSeconds do
-                            if not isCurrent() or not CONFIG.AUTO_REJOIN or Hop.Busy
+                            if not isCurrent() or not CONFIG.AUTO_REJOIN or LT.safetyPaused or Hop.Busy
                                 or (LT.TransferLock.Owner ~= nil and LT.TransferLock.Owner ~= "rejoin") then break end
                             task.wait(1)
                         end
@@ -3542,26 +3986,39 @@ end
 
 track(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, message, failedPlaceId)
     if not isCurrent() or failedPlayer ~= player then return end
-    -- A rejected/failed transfer must release the latch so the next attempt can queue again.
-    if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
-    autoExecQueued = false
-    if Hop.Busy then
-        hopFailed("teleport init failed: " .. tostring(message or result), Hop.Serial)
-    elseif LT.TransferLock.Owner == "rejoin" then
-        LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+    local lock = LT.TransferLock
+    local owner, generation = lock.Owner, lock.Generation
+    local now = os.clock()
+    -- Roblox can emit both TeleportInitFailed and OnTeleport(Failed) for one attempt.
+    -- Fence duplicate notifications and never clear a lock whose generation changed.
+    if now < (lock.FailureFenceUntil or 0) or owner == nil then return end
+    if owner == "hop" then
+        if not Hop or not Hop.Busy or Hop.TransferToken ~= generation then return end
+        lock.FailureFenceUntil = now + 5
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+        autoExecQueued = false
+        hopFailed("teleport init failed: " .. tostring(message or result), Hop.Serial, generation)
+    elseif owner == "rejoin" then
+        if not Rejoin or Rejoin.TransferToken ~= generation then return end
+        lock.FailureFenceUntil = now + 5
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+        autoExecQueued = false
+        LT.releaseTransferLock("rejoin", generation)
         Rejoin.TransferToken = nil
-        Rejoin.Requested = CONFIG.AUTO_REJOIN == true
+        Rejoin.Requested = CONFIG.AUTO_REJOIN == true and not LT.safetyPaused
         Rejoin.Reason = "teleport init failed: " .. tostring(message or result)
-        if CONFIG.AUTO_REJOIN and not Rejoin.Running then requestRejoin(Rejoin.Reason) end
-    else
-        LT.clearTransferLock()
-        if CONFIG.AUTO_REJOIN and (not failedPlaceId or failedPlaceId == game.PlaceId) then
-            requestRejoin("teleport init failed: " .. tostring(message or result))
+        if CONFIG.AUTO_REJOIN and not LT.safetyPaused and not Rejoin.Running then requestRejoin(Rejoin.Reason) end
+    elseif owner == "external" and lock.InFlight then
+        lock.FailureFenceUntil = now + 5
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+        autoExecQueued = false
+        LT.releaseTransferLock("external", generation)
+        if CONFIG.AUTO_REJOIN and not LT.safetyPaused and (not failedPlaceId or failedPlaceId == game.PlaceId) then
+            requestRejoin("external teleport init failed: " .. tostring(message or result))
         end
     end
-    -- Match the working full hub: restore the queue after a failed attempt, without stacking copies.
     task.delay(1, function()
-        if isCurrent() then queueAutoExecute("retry after failed teleport") end
+        if isCurrent() and not LT.safetyPaused then queueAutoExecute("retry after failed teleport") end
     end)
 end))
 track(player.OnTeleport:Connect(function(state, placeId)
@@ -3570,48 +4027,57 @@ track(player.OnTeleport:Connect(function(state, placeId)
         local transferGeneration, transferOwner = LT.markTransferInFlight()
         if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = true end
         if transferOwner == "external" then
-            -- External/server-initiated transfers have no Hop/Rejoin worker watchdog.
-            -- Release only this exact stale lock if the same server is still active 90s later.
             local originJob = tostring(game.JobId or "")
             task.delay(90, function()
                 local lock = LT.TransferLock
                 if isCurrent() and transferGeneration ~= nil
                     and lock.Owner == "external" and lock.Generation == transferGeneration
                     and tostring(game.JobId or "") == originJob then
+                    lock.FailureFenceUntil = math.max(lock.FailureFenceUntil or 0, os.clock() + 5)
                     LT.releaseTransferLock("external", transferGeneration)
                     if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
                     pushLog("External server transfer did not complete within 90 seconds; stale transfer lock released.")
-                    if CONFIG.AUTO_REJOIN and Rejoin and Rejoin.Requested and not Rejoin.Running and requestRejoin then
+                    if CONFIG.AUTO_REJOIN and not LT.safetyPaused and Rejoin and Rejoin.Requested and not Rejoin.Running and requestRejoin then
                         requestRejoin(Rejoin.Reason or "external transfer timed out")
                     end
                 end
             end)
         end
         if ManualTweenState.Active and stopSelectedAreaTween then stopSelectedAreaTween("Stopped because a server transfer started.", true) end
-        -- Covers transfers initiated outside this script as well as Auto Hop / Auto Rejoin.
         queueAutoExecute("teleport starting")
         return
     end
     if state ~= Enum.TeleportState.Failed then return end
-    if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
-    autoExecQueued = false
-    if Hop.Busy then
-        hopFailed("teleport state failed", Hop.Serial)
-    elseif LT.TransferLock.Owner == "rejoin" then
-        LT.releaseTransferLock("rejoin", Rejoin.TransferToken)
+    local lock = LT.TransferLock
+    local owner, generation = lock.Owner, lock.Generation
+    local now = os.clock()
+    if now < (lock.FailureFenceUntil or 0) or owner == nil then return end
+    if owner == "hop" then
+        if not Hop or not Hop.Busy or Hop.TransferToken ~= generation then return end
+        lock.FailureFenceUntil = now + 5
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+        autoExecQueued = false
+        hopFailed("teleport state failed" .. (placeId and " (place " .. tostring(placeId) .. ")" or ""), Hop.Serial, generation)
+    elseif owner == "rejoin" then
+        if not Rejoin or Rejoin.TransferToken ~= generation then return end
+        lock.FailureFenceUntil = now + 5
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+        autoExecQueued = false
+        LT.releaseTransferLock("rejoin", generation)
         Rejoin.TransferToken = nil
-        Rejoin.Requested = CONFIG.AUTO_REJOIN == true
+        Rejoin.Requested = CONFIG.AUTO_REJOIN == true and not LT.safetyPaused
         Rejoin.Reason = "teleport state failed" .. (placeId and " (place " .. tostring(placeId) .. ")" or "")
-        if CONFIG.AUTO_REJOIN and not Rejoin.Running then requestRejoin(Rejoin.Reason) end
-    else
-        LT.clearTransferLock()
-        if CONFIG.AUTO_REJOIN then
-            requestRejoin("teleport state failed" .. (placeId and " (place " .. tostring(placeId) .. ")" or ""))
-        end
+        if CONFIG.AUTO_REJOIN and not LT.safetyPaused and not Rejoin.Running then requestRejoin(Rejoin.Reason) end
+    elseif owner == "external" and lock.InFlight then
+        lock.FailureFenceUntil = now + 5
+        if LT.trainingAreaGuard then LT.trainingAreaGuard.TransferPending = false end
+        autoExecQueued = false
+        LT.releaseTransferLock("external", generation)
+        if CONFIG.AUTO_REJOIN and not LT.safetyPaused then requestRejoin("external teleport state failed") end
     end
 end))
 track(GuiService.ErrorMessageChanged:Connect(function(message)
-    if isCurrent() and CONFIG.AUTO_REJOIN and type(message) == "string" and message ~= "" then
+    if isCurrent() and not LT.safetyPaused and CONFIG.AUTO_REJOIN and type(message) == "string" and message ~= "" then
         requestRejoin("disconnect/error screen")
     end
 end))
@@ -3648,9 +4114,9 @@ end))
 startInvisibleWorker = function()
     Invis.Worker += 1
     local workerId = Invis.Worker
-    if not Invis.On then return end
+    if not Invis.On or LT.safetyPaused then return end
     task.spawn(function()
-        while isCurrent() and gui.Parent and Invis.On and workerId == Invis.Worker do
+        while isCurrent() and gui.Parent and Invis.On and not LT.safetyPaused and workerId == Invis.Worker do
             if not Invis.Invisible then sendInvisible() end
             task.wait(1.5)
         end
@@ -3688,6 +4154,54 @@ LT.isPlayerNearRoute = function(position, radius)
         end
     end
     return false
+end
+
+-- Full 3D distance from every other player's live root to the current flight segment.
+-- This is intentionally separate from Auto Hop's friend filter: route safety considers everyone.
+LT.isPlayerNearRouteSegment = function(segmentStart, segmentEnd, radius)
+    local segment = segmentEnd - segmentStart
+    local lengthSquared = segment:Dot(segment)
+    local radiusSquared = radius * radius
+    for _, other in ipairs(Players:GetPlayers()) do
+        if other ~= player then
+            local position = getLivingPosition(other.Character)
+            if position then
+                local t = lengthSquared > 0.01 and math.clamp((position - segmentStart):Dot(segment) / lengthSquared, 0, 1) or 0
+                local closest = segmentStart + segment * t
+                local offset = position - closest
+                local distanceSquared = offset:Dot(offset)
+                if distanceSquared <= radiusSquared then
+                    return true, other.Name, math.sqrt(distanceSquared)
+                end
+            end
+        end
+    end
+    return false, nil, nil
+end
+
+local function isSavedGroundLocationClear(targetPosition)
+    if typeof(targetPosition) ~= "Vector3" then return false, "saved position is invalid" end
+    local x, y, z = targetPosition.X, targetPosition.Y, targetPosition.Z
+    if x ~= x or y ~= y or z ~= z or math.abs(x) > 1000000 or math.abs(y) > 1000000 or math.abs(z) > 1000000 then
+        return false, "saved position contains invalid coordinates"
+    end
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {player.Character}
+    params.IgnoreWater = true
+    pcall(function() params.RespectCanCollide = true end)
+
+    local floorHit = workspace:Raycast(targetPosition + Vector3.new(0, 2, 0), Vector3.new(0, -11, 0), params)
+    if not floorHit or floorHit.Material == Enum.Material.Water or floorHit.Normal.Y < 0.45 then
+        return false, "no stable collidable ground was found beneath the saved position"
+    end
+    if floorHit.Instance and floorHit.Instance:IsA("BasePart") and not floorHit.Instance.CanCollide then
+        return false, "the saved position is above non-collidable geometry"
+    end
+
+    local ceilingHit = workspace:Raycast(targetPosition + Vector3.new(0, 1.5, 0), Vector3.new(0, 5.5, 0), params)
+    if ceilingHit then return false, "overhead clearance is blocked at the saved position" end
+    return true, "ground and overhead clearance verified"
 end
 
 local function restorePreviousPosition(targetPosition)
@@ -3742,6 +4256,11 @@ local function restorePreviousPosition(targetPosition)
     end
     if distance > 3500 then
         finishReturn("Return skipped: saved spot is too far from this spawn (" .. math.floor(distance) .. " studs).")
+        return
+    end
+    local groundClear, groundReason = isSavedGroundLocationClear(targetPosition)
+    if not groundClear then
+        finishReturn("Return skipped: " .. tostring(groundReason) .. ".")
         return
     end
     if humanoid.Health <= 0 or player.Character ~= character then
@@ -3827,14 +4346,22 @@ local userMovementKeys = {
     [Enum.KeyCode.Space] = true,
 }
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
-    if not isCurrent() or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then return end
+    if not isCurrent() or LT.safetyPaused or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then return end
+    if ManualTweenState.Active or ManualTweenState.Planning or NaturalFlightState.Active then return end
     if UserInputService:GetFocusedTextBox() then return end
+    -- Keyboard movement is caught immediately. Touch/gamepad direction is detected
+    -- from Humanoid.MoveDirection by the guard below, avoiding false pauses from UI taps.
     local isManualMovement = userMovementKeys[input.KeyCode] == true
-        or input.UserInputType == Enum.UserInputType.Touch
-        or (input.UserInputType == Enum.UserInputType.Gamepad1 and input.KeyCode == Enum.KeyCode.Thumbstick1)
     if isManualMovement then
+        LT.trainingAreaGuard.ManualPaused = true
+        LT.trainingAreaGuard.ManualPauseReason = "Manual movement input"
         LT.trainingAreaGuard.ManualMoveGraceUntil = os.clock() + 4
         LT.trainingAreaGuard.OutsideSince = nil
+        if tweenStatusLabel and tweenStatusLabel.Parent and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then
+            tweenStatusLabel.Text = "MANUAL MOVEMENT • Auto-return paused. Press TWEEN to resume monitoring."
+            tweenStatusLabel.TextColor3 = C.sub
+        end
+        if LT.refreshDiagnostics then LT.refreshDiagnostics() end
     end
 end))
 if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
@@ -3845,7 +4372,7 @@ if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
         local retryDelaySeconds = 12
         while isCurrent() and gui.Parent do
             local target = selectedTrainingArea
-            if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and not guard.Paused and not autoTweenJoinPending
+            if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and not LT.safetyPaused and not guard.Paused and not guard.ManualPaused and not autoTweenJoinPending
                 and target and typeof(target.Position) == "Vector3" then
                 local character = player.Character
                 local humanoid = character and character:FindFirstChildOfClass("Humanoid")
@@ -3853,7 +4380,8 @@ if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
                 local characterReady = character ~= nil and humanoid ~= nil and humanoid.Health > 0
                     and root ~= nil and root:IsA("BasePart") and root:IsDescendantOf(workspace)
                 local movementBusy = ManualTweenState.Active or ManualTweenState.Planning
-                local equipmentBusy = guard.EquipmentBusyUntil ~= nil and os.clock() < guard.EquipmentBusyUntil
+                local equipmentBusy = (guard.EquipmentBusyUntil ~= nil and os.clock() < guard.EquipmentBusyUntil)
+                    or LT.isEquipmentBusy()
                 local transferBusy = guard.TransferPending or ReturnState.Restoring or ReturnState.Tween ~= nil
                     or LT.isTransferBusy() or (Hop and Hop.Busy) or (Rejoin and (Rejoin.Running or Rejoin.Requested))
 
@@ -3871,9 +4399,17 @@ if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
                     local directionalInputActive = keyboardMovementHeld
                         or (humanoid.MoveDirection.Magnitude > 0.1)
                     if directionalInputActive then
-                        -- MoveDirection also covers sustained touch joystick and gamepad movement.
+                        -- MoveDirection also covers touch joystick and gamepad input.
+                        -- Treat deliberate movement as an explicit pause until TWEEN is pressed.
+                        guard.ManualPaused = true
+                        guard.ManualPauseReason = "Manual character movement"
                         guard.ManualMoveGraceUntil = os.clock() + 1.0
                         guard.OutsideSince = nil
+                        if tweenStatusLabel and tweenStatusLabel.Parent then
+                            tweenStatusLabel.Text = "MANUAL MOVEMENT • Auto-return paused. Press TWEEN to resume monitoring."
+                            tweenStatusLabel.TextColor3 = C.sub
+                        end
+                        if LT.refreshDiagnostics then LT.refreshDiagnostics() end
                     end
                     if guard.LastTargetName ~= target.Name then
                         guard.LastTargetName = target.Name
@@ -3938,6 +4474,11 @@ task.spawn(function()
             -- matching the original behavior for already-nearby players.
             table.clear(detection.Inside)
             table.clear(detection.PendingEntries)
+        elseif LT.safetyPaused then
+            -- While globally paused, track presence without queueing entries. A player
+            -- already inside when pause is released must leave and re-enter before a hop.
+            table.clear(detection.PendingEntries)
+            detection.Inside = insidePlayers
         else
             -- An entry remains pending during the cooldown, but is discarded if
             -- that player leaves before a hop can begin.
@@ -3955,7 +4496,7 @@ task.spawn(function()
             end
             detection.Inside = insidePlayers
 
-            if next(detection.PendingEntries) ~= nil
+            if not LT.safetyPaused and next(detection.PendingEntries) ~= nil
                 and not autoTweenJoinPending and not ManualTweenState.Active and not ManualTweenState.Planning
                 and not ReturnState.Restoring and not LT.isTransferBusy() and not Hop.Busy
                 and not (Rejoin and (Rejoin.Running or Rejoin.Requested))
@@ -4004,6 +4545,88 @@ task.spawn(function()
     end
 end)
 
+-- System Health Monitor: read-only checks; it never changes settings or movement state.
+LT.updateSystemHealth = function(force)
+    local now = os.clock()
+    if not force and now - (LT.healthState.LastUpdated or 0) < 1.5 then return end
+    local items = {}
+    local function set(name, value, level)
+        local color = level == "ok" and Color3.fromRGB(120, 220, 155)
+            or (level == "warn" and Color3.fromRGB(255, 190, 110) or Color3.fromRGB(255, 120, 120))
+        items[name] = {Value = value, Color = color, Level = level}
+    end
+
+    local character = player.Character
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = getRoot(character)
+    if character and humanoid and humanoid.Health > 0 and root and root:IsDescendantOf(workspace) then
+        set("Character", "Alive • " .. tostring(humanoid.FloorMaterial == Enum.Material.Air and "airborne" or "grounded"), "ok")
+    else
+        set("Character", "Not ready / dead / respawning", "warn")
+    end
+
+    local movementText = LT.safetyPaused and "GLOBAL PAUSE" or (ManualTweenState.Planning and "Planning route"
+        or (ManualTweenState.Active and tostring(ManualTweenState.Mode or "Active")
+        or (LT.trainingAreaGuard.ManualPaused and "Auto-return manually paused" or "Idle")))
+    set("Movement", movementText, LT.safetyPaused and "warn" or "ok")
+
+    local backendOk, backend = pcall(getNaturalFlightBackend)
+    set("Flight Input", backendOk and backend and ("Input backend detected • " .. tostring(backend.Kind or "executor API") .. " (not runtime-tested)") or "No supported input backend detected", backendOk and backend and "ok" or "warn")
+
+    local playerNear = false
+    local playerName = nil
+    if root and LT.isPlayerNearRouteSegment then
+        playerNear, playerName = LT.isPlayerNearRouteSegment(root.Position, root.Position, 26)
+    end
+    set("Player Safety", playerNear and ("Nearby • " .. tostring(playerName)) or "No player in 26-stud safety radius", playerNear and "warn" or "ok")
+
+    local lock = LT.TransferLock
+    local transferAge = lock.StartedAt and (now - lock.StartedAt) or 0
+    local transferValue = lock.Owner and (tostring(lock.Owner) .. (lock.InFlight and " • in flight" or " • pending")) or "Idle"
+    local transferLevel = lock.Owner and (transferAge > 60 and "warn" or "ok") or "ok"
+    set("Transfer", transferValue, transferLevel)
+
+    local equipmentOwner = LT.EquipmentLock.Owner
+    local equipmentAge = LT.EquipmentLock.StartedAt and (now - LT.EquipmentLock.StartedAt) or 0
+    set("Equipment", equipmentOwner and (tostring(equipmentOwner) .. string.format(" • %.1fs", equipmentAge)) or "Idle", equipmentOwner and (equipmentAge > 20 and "warn" or "ok") or "ok")
+
+    local safe = LT.lastSafePosition
+    local safeAge = safe and safe.CapturedAt and (os.time() - safe.CapturedAt) or nil
+    if not CONFIG.AUTO_RETURN_POSITION then
+        set("Return Position", "OFF • no transfer snapshot required", "ok")
+    elseif safeAge and safeAge >= 0 and safeAge <= 180 then
+        set("Return Position", "Safe ground saved • " .. tostring(safeAge) .. "s old", "ok")
+    else
+        set("Return Position", "No recent verified grounded position", "warn")
+    end
+
+    local canWrite = type(writefile) == "function"
+    local canRead = type(readfile) == "function"
+    set("Config Save", canWrite and (canRead and "Read/write APIs detected • not write-tested" or "Write API detected • readback unavailable") or "Session cache only", canWrite and "ok" or "warn")
+
+    local overall = "HEALTHY"
+    for _, record in pairs(items) do
+        if record.Level == "error" then overall = "ERROR" break end
+        if record.Level == "warn" and overall == "HEALTHY" then overall = "WARNING" end
+    end
+    if LT.safetyPaused then overall = "WARNING" end
+    LT.healthState.Items = items
+    LT.healthState.Overall = overall
+    LT.healthState.LastUpdated = now
+    if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+end
+
+task.spawn(function()
+    while isCurrent() and gui.Parent do
+        local okHealth, healthError = pcall(LT.updateSystemHealth, false)
+        if not okHealth then
+            LT.healthState.LastMonitorError = tostring(healthError)
+            LT.healthState.Overall = "WARNING"
+        end
+        task.wait(2)
+    end
+end)
+
 -- Restore the displayed toggle state from the loaded settings without firing callbacks.
 setIgnoreFriends(CONFIG.AUTO_HOP_IGNORE_FRIENDS, true)
 setAutoHop(CONFIG.AUTO_HOP_ENABLED, true)
@@ -4012,6 +4635,10 @@ setReturnPosition(CONFIG.AUTO_RETURN_POSITION, true)
 setAutoInvisible(CONFIG.AUTO_INVISIBLE, true)
 if setAutoTweenNpcOnJoin then setAutoTweenNpcOnJoin(CONFIG.AUTO_TWEEN_NPC_ON_JOIN, true) end
 if setAutoTweenTrainingOnJoin then setAutoTweenTrainingOnJoin(CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, true) end
+if LT.safetyPaused then
+    LT.setGlobalSafetyPause(true, true)
+end
+if LT.updateSystemHealth then LT.updateSystemHealth(true) end
 switchPage(CONFIG.LAST_PAGE)
 
 do -- window drag, reopen button and shutdown UI scope
@@ -4173,6 +4800,8 @@ end)
 
 -- Safe cleanup if the UI is destroyed or the script is re-executed.
 gui.Destroying:Connect(function()
+    LT.safetyPaused = true
+    if LT.trainingAreaGuard then LT.trainingAreaGuard.Paused = true end
     if stopSelectedAreaTween then stopSelectedAreaTween("Script unloaded.", true) end
     if genv.RYU_NEARBY_STOP_MOVEMENT then genv.RYU_NEARBY_STOP_MOVEMENT = nil end
     if not LT.TransferLock.InFlight then LT.clearTransferLock() end
