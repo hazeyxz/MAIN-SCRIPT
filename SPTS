@@ -14,7 +14,7 @@
 --// =====================================================================
 --// Lucifer's Thrall - Nearby Player / Auto Hop / Auto Rejoin / Return Position / Auto Invisibility
 --// Standalone lightweight build using Lucifer's Thrall black / antique-gold / crimson branding.
---// No ESP. Includes manual Training Areas/NPC flight, verified category-based hotbar equipment, and optional per-training weight support. No farming, quests, shops, or BT recovery.
+--// No ESP. Includes manual Training Areas/NPC flight, verified category-based hotbar equipment, optional per-training weights, and BT low-health retreat/recovery. No automated stat-farming macro, quests, or shops.
 --// Branding refresh only: all original feature logic and settings remain unchanged.
 --// The radius visualization uses cyan Beam rings on a separate local carrier that follows the character.
 --// =====================================================================
@@ -40,6 +40,15 @@ LT = {
     safetyPauseSnapshot = nil,
     lastSafePosition = nil,
     healthState = {Items = {}, LastUpdated = 0, Overall = "CHECKING"},
+    btRecovery = {
+        Enabled = true, Busy = false, WorkerRunning = false, WorkerSerial = 0,
+        CancelRequested = false, Phase = "IDLE", Status = "Ready • monitoring selected BT area",
+        TargetArea = nil, RetreatPosition = nil, RetreatCandidate = nil, PreviousSafePosition = nil,
+        ExcludedRetreatCandidates = {}, RetreatCandidateCache = nil, RetreatCandidateCacheAt = 0,
+        LastHealth = nil, LastHealthCharacter = nil, DamageWindow = 0,
+        LastDamageAt = 0, LastError = nil, LastCompletedAt = nil, NextRetryAt = 0,
+        LastUiRefreshAt = 0, EquipmentWarning = nil, EquipmentVerified = nil,
+    },
     diagnosticHistory = {},
     diagnosticPageBuilt = false,
     npcAutoManualPaused = false,
@@ -110,6 +119,8 @@ LT = {
         Nearby = "Waiting for player scan...", Invisibility = "Checking...", Activity = "Hub started.",
     },
     equipmentState = {Category = "—", Target = "—", Tool = "Not checked", Weight = "Not checked", Result = "Waiting", Detail = "No equipment check has run yet."},
+    -- Tracks the game-required two-second cooldown when switching BT chains <-> Fist dumbbells.
+    specialWeightState = {Character = nil, ActiveFamily = nil, ActiveGroup = nil, ActiveLevel = nil, LastFamily = nil, LastReleasedAt = nil, LastAppliedAt = nil},
     autoTweenNpcRequestSerial = 0,
     -- One monitor enforces the selected training destination while Training Auto TWEEN is ON.
     trainingAreaGuard = {Paused = false, ManualPaused = false, ManualPauseReason = nil, OutsideSince = nil, LastAttemptAt = nil, LastTargetName = nil, TransferPending = false, EquipmentBusySerial = 0, Running = false, ManualMoveGraceUntil = 0},
@@ -144,11 +155,31 @@ if type(queuedPosition) == "table" and queuedPosition.Enabled == true
         return value ~= nil and value == value and value > -math.huge and value < math.huge
     end
     if finiteNumber(x) and finiteNumber(y) and finiteNumber(z)
-        and capturedAt and capturedAt <= now + 5 and (now - capturedAt) <= 240 then
+        and capturedAt and capturedAt <= now + 5 and (now - capturedAt) <= 86400 then
         pendingReturnPosition = Vector3.new(x, y, z)
     end
 end
-local ReturnState = {Restoring = pendingReturnPosition ~= nil, Tween = nil, Cancelled = false, CancelRequested = false}
+local ReturnState = {
+    Restoring = false, Tween = nil, Cancelled = false, CancelRequested = false,
+    PendingPosition = pendingReturnPosition, WorkerRunning = false, WorkerSerial = 0,
+    RestartAfterPause = false, Completed = false, Attempts = 0,
+    SuppressTrainingGuard = false,
+    Status = pendingReturnPosition and "Saved position queued" or "No pending return",
+    LastMessage = nil,
+}
+LT.cancelPendingPreviousReturn = function(reason)
+    ReturnState.WorkerSerial += 1
+    ReturnState.WorkerRunning = false
+    ReturnState.PendingPosition = nil
+    ReturnState.Restoring = false
+    ReturnState.Cancelled = true
+    ReturnState.CancelRequested = true
+    ReturnState.RestartAfterPause = false
+    ReturnState.Status = "Cancelled by user"
+    if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
+    ReturnState.Tween = nil
+    if reason then ReturnState.LastMessage = tostring(reason) end
+end
 
 if type(genv.RYU_NEARBY_CONNECTIONS) == "table" then
     for _, connection in ipairs(genv.RYU_NEARBY_CONNECTIONS) do
@@ -347,7 +378,7 @@ LUCIFERS_THRALL_LOGO_IMAGE = resolveLucifersThrallLogo()
 
 -- Only settings needed by the remaining features.
 local CONFIG = {
-    CONFIG_VERSION = 6,
+    CONFIG_VERSION = 10,
     GLOBAL_SAFETY_PAUSED = false,
     SAFE_FLIGHT_MODE = true, -- default strict mode: no blind route fallback and no emergency noclip
     AUTO_TWEEN_RETURN_DISTANCE = 8,
@@ -358,6 +389,8 @@ local CONFIG = {
     AUTO_RETURN_POSITION = false, -- return after a server transfer only when the path and destination are clear
     AUTO_INVISIBLE = true,
     AUTO_EQUIP_TRAINING_TOOLS = true,
+    BT_HEALTH_RECOVERY_ENABLED = true,
+    BT_RETREAT_HEALTH_PERCENT = 80,
     WEIGHT_SUPPORT_FS = false,
     WEIGHT_SUPPORT_BT = true, -- v3 enables automatic best-available BT chain selection by default
     BT_WEIGHT_AUTO = true, -- choose highest BT chain tier the player's current BT stat qualifies for
@@ -407,6 +440,9 @@ local function loadConfig()
     if type(data.AUTO_HOP_IGNORE_FRIENDS) == "boolean" then CONFIG.AUTO_HOP_IGNORE_FRIENDS = data.AUTO_HOP_IGNORE_FRIENDS end
     if type(data.AUTO_REJOIN) == "boolean" then CONFIG.AUTO_REJOIN = data.AUTO_REJOIN end
     if type(data.AUTO_RETURN_POSITION) == "boolean" then CONFIG.AUTO_RETURN_POSITION = data.AUTO_RETURN_POSITION end
+    if type(data.BT_HEALTH_RECOVERY_ENABLED) == "boolean" then CONFIG.BT_HEALTH_RECOVERY_ENABLED = data.BT_HEALTH_RECOVERY_ENABLED end
+    local btRetreatPercent = tonumber(data.BT_RETREAT_HEALTH_PERCENT)
+    if btRetreatPercent then CONFIG.BT_RETREAT_HEALTH_PERCENT = math.clamp(math.floor(btRetreatPercent + 0.5), 30, 85) end
     if type(data.SAFE_FLIGHT_MODE) == "boolean" then CONFIG.SAFE_FLIGHT_MODE = data.SAFE_FLIGHT_MODE end
     if type(data.GLOBAL_SAFETY_PAUSED) == "boolean" then CONFIG.GLOBAL_SAFETY_PAUSED = data.GLOBAL_SAFETY_PAUSED end
     local autoReturnDistance = tonumber(data.AUTO_TWEEN_RETURN_DISTANCE)
@@ -421,6 +457,9 @@ local function loadConfig()
         CONFIG.AUTO_EQUIP_TRAINING_TOOLS = data.AUTO_EQUIP_TRAINING_TOOLS
     end
     local savedVersion = tonumber(data.CONFIG_VERSION) or 0
+    -- v10 raises the default BT retreat trigger to 80% HP for earlier safety intervention.
+    -- Older saved configs carried the previous 60% default and had no UI control, so migrate once.
+    if savedVersion < 10 then CONFIG.BT_RETREAT_HEALTH_PERCENT = 80 end
     for _, key in ipairs({"WEIGHT_SUPPORT_FS", "WEIGHT_SUPPORT_BT", "WEIGHT_SUPPORT_PSY", "WEIGHT_SUPPORT_MS", "WEIGHT_SUPPORT_JF"}) do
         if type(data[key]) == "boolean" then
             -- One-time migration: older configs had BT support OFF by default. v3 turns it
@@ -487,6 +526,7 @@ local function scheduleSaveConfig()
 end
 loadConfig()
 LT.safetyPaused = CONFIG.GLOBAL_SAFETY_PAUSED == true
+LT.btRecovery.Enabled = CONFIG.BT_HEALTH_RECOVERY_ENABLED == true
 LT.trainingAreaGuard.Paused = LT.safetyPaused
 autoTweenJoinPending = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN == true or CONFIG.AUTO_TWEEN_NPC_ON_JOIN == true
 
@@ -626,6 +666,9 @@ local function queueAutoExecute(reason, returnSnapshot)
         local okCapture, captured = pcall(captureReturnPosition)
         if okCapture then snapshot = captured end
     end
+    if CONFIG.AUTO_RETURN_POSITION and type(snapshot) ~= "table" then
+        pushLog("Return Position warning: this transfer has no recent verified grounded snapshot. An externally initiated transfer cannot be cancelled here, so automatic return may be unavailable in the next server.")
+    end
     local okQueue, queueResult = pcall(queueFunction, buildAutoExecPayload(AUTO_EXECUTE_URL, snapshot))
     if not okQueue or queueResult == false then
         pushLog("Auto Execute queue failed: " .. tostring(okQueue and "executor rejected the queue" or queueResult))
@@ -754,7 +797,7 @@ round(LT.equipmentCheckButton, 9)
 LT.equipmentRulesCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 112), BackgroundColor3 = C.card, BackgroundTransparency = 0.16, BorderSizePixel = 0}, LT.equipmentContent)
 round(LT.equipmentRulesCard, 14); border(LT.equipmentRulesCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "WHAT THE HUB CAN VERIFY", TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, LT.equipmentRulesCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 29), Size = UDim2.new(1, -26, 0, 74), BackgroundTransparency = 1, Text = "FS: slot 1 + exact Fist Training tool. PSY: slot 3 + exact Meditate tool. BT: slot 2 + any Tool in hand because the source has no named normal BT tool. FS/BT weights: named tools must be found and held before the request. Generic Leg Weight requests do not have a verified removal remote. The client can verify local equipment and request dispatch, not server-side acceptance or actual stat gain.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, LT.equipmentRulesCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 29), Size = UDim2.new(1, -26, 0, 74), BackgroundTransparency = 1, Text = "Weight menu controls: 4 = Walkspeed/Jump Force (Leg Weight), 5 = BT (Chains), 6 = Fist (Dumbbells). The script selects Weight N through the visible game menu; it does not send weight RemoteEvents. PSY has no confirmed key mapping and stays manual. Local Tool state can be checked, but server acceptance is not exposed to this client.", TextColor3 = C.sub, TextSize = 7, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, LT.equipmentRulesCard)
 
 LT.setEquipmentDashboard = function(category, target, result, toolResult, weightResult, detail, resultColor)
     LT.equipmentState.Category = tostring(category or LT.equipmentState.Category)
@@ -786,12 +829,12 @@ do -- Diagnostics UI: global pause, live health status, and retained event histo
         if LT.setGlobalSafetyPause then LT.setGlobalSafetyPause(not LT.safetyPaused) end
     end)
 
-    local healthCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 226), BackgroundColor3 = C.card, BackgroundTransparency = 0.14, BorderSizePixel = 0}, LT.diagnosticsContent)
+    local healthCard = make("Frame", {LayoutOrder = 2, Size = UDim2.new(1, 0, 0, 252), BackgroundColor3 = C.card, BackgroundTransparency = 0.14, BorderSizePixel = 0}, LT.diagnosticsContent)
     round(healthCard, 13); border(healthCard)
     make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -120, 0, 17), BackgroundTransparency = 1, Text = "SYSTEM HEALTH MONITOR", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, healthCard)
     LT.healthOverallLabel = make("TextLabel", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 9), Size = UDim2.fromOffset(90, 16), BackgroundTransparency = 1, Text = "CHECKING", TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Right}, healthCard)
     LT.healthRows = {}
-    local healthNames = {"Character", "Movement", "Flight Input", "Player Safety", "Transfer", "Equipment", "Return Position", "Config Save"}
+    local healthNames = {"Character", "Movement", "Flight Input", "Player Safety", "Transfer", "Equipment", "Return Position", "Config Save", "BT Survival"}
     for index, name in ipairs(healthNames) do
         local rowY = 32 + (index - 1) * 20
         local nameLabel = make("TextLabel", {Position = UDim2.fromOffset(13, rowY), Size = UDim2.new(0.34, -8, 0, 16), BackgroundTransparency = 1, Text = name, TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, healthCard)
@@ -1218,6 +1261,7 @@ end
 local FLIGHT_KEYCODES = {
     Space = {Enum = Enum.KeyCode.Space, Virtual = 0x20},
     W = {Enum = Enum.KeyCode.W, Virtual = 0x57},
+    Control = {Enum = Enum.KeyCode.LeftControl, Virtual = 0x11},
 }
 
 local function sendNaturalFlightKey(keyName, isDown)
@@ -1343,17 +1387,23 @@ local TRAINING_HOTBAR = {
     PSY = {Slot = 3, ExpectedTool = "Meditate", Label = "Meditate"},
 }
 
+-- Weight selection uses the game's visible controls only: 4 = MS/JF, 5 = BT, 6 = FS.
+-- No weight RemoteEvent is invoked by this build. PSY has no hotkey mapping supplied by the user,
+-- so it remains manual-only rather than guessing a category key.
 local WEIGHT_RULES = {
-    FS = {EnabledKey = "WEIGHT_SUPPORT_FS", Request = "FistWeight_Request", LevelKey = "FIST_WEIGHT_NUMBER", Max = 7, Label = "Fist Weight", Tool = "Fist Training2"},
-    BT = {EnabledKey = "WEIGHT_SUPPORT_BT", Request = "BTWeight_Request", LevelKey = "BT_WEIGHT_NUMBER", Max = 4, Label = "BT Weight", Tool = "BTWeight"},
-    PSY = {EnabledKey = "WEIGHT_SUPPORT_PSY", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight (generic)"},
-    MS = {EnabledKey = "WEIGHT_SUPPORT_MS", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight"},
-    JF = {EnabledKey = "WEIGHT_SUPPORT_JF", Request = "EquipWeight_Request", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight"},
+    FS = {EnabledKey = "WEIGHT_SUPPORT_FS", LevelKey = "FIST_WEIGHT_NUMBER", Max = 7, Label = "Fist Weight", Tool = "Fist Training2", ControlKey = "Six"},
+    BT = {EnabledKey = "WEIGHT_SUPPORT_BT", LevelKey = "BT_WEIGHT_NUMBER", Max = 4, Label = "BT Weight", Tool = "BTWeight", ControlKey = "Five"},
+    PSY = {EnabledKey = "WEIGHT_SUPPORT_PSY", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight (generic)", ControlKey = nil},
+    MS = {EnabledKey = "WEIGHT_SUPPORT_MS", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight", ControlKey = "Four"},
+    JF = {EnabledKey = "WEIGHT_SUPPORT_JF", LevelKey = "LEG_WEIGHT_NUMBER", Max = 9, Label = "Leg Weight", ControlKey = "Four"},
 }
 -- Area-specific SPTS Chain I-IV training requirements, verified against the current
 -- SPTS Dumbbells and Chains table. A chain can be equippable in Ice Bath but too heavy
 -- for a higher BT area; using a too-heavy chain in that area gives no BT gain.
--- BTWeight_Request levels 1-4 map to Chain I-IV in the original RYU source.
+-- BT weight levels 1-4 map to Chain I-IV in the original RYU source; selection below uses the game's UI.
+-- Separate global equip gates matter in a small edge case: Chain IV needs 400 Sx
+-- to equip even though the Ice Bath's area-specific threshold is listed as 399.9 Sx.
+local BT_CHAIN_EQUIP_REQUIREMENTS = {25e12, 60e15, 150e18, 400e21}
 local BT_CHAIN_REQUIREMENTS_BY_AREA = {
     ["100 BT"]   = {25e12, 60e15, 150e18, 399.9e21},
     ["10K BT"]   = {66.25e12, 159e15, 397.5e18, 1.059e24},
@@ -1363,6 +1413,13 @@ local BT_CHAIN_REQUIREMENTS_BY_AREA = {
     ["1B BT"]    = {3.267e15, 7.841e18, 19.60e21, 52.27e24},
     ["100B BT"]  = {8.657e15, 20.77e18, 51.94e21, 138.5e24},
     ["10T BT"]   = {22.94e15, 55.06e18, 137.6e21, 367e24},
+}
+-- SPTS weight eligibility from the current wiki tables. These are stat gates, not
+-- guessed unlock remotes: never request a weight the player is not eligible to use.
+LT.FIST_DUMBBELL_REQUIREMENTS = {250e12, 30e15, 3e18, 300e18, 35e21, 3.5e24, 400e24}
+LT.LEG_WEIGHT_REQUIREMENTS = {
+    {100, 500}, {5e3, 10e3}, {10e3, 20e3}, {50e3, 50e3},
+    {250e3, 250e3}, {1e6, 1e6}, {5e6, 5e6}, {25e6, 25e6}, {100e6, 100e6},
 }
 local BT_SUFFIX_POWERS = {
     [""] = 1, K = 1e3, M = 1e6, B = 1e9, T = 1e12, QA = 1e15,
@@ -1444,16 +1501,85 @@ local function readPlayerBTStatValue()
     return nil
 end
 
+LT.readTrainingWeightStatValue = function(statKey)
+    if statKey == "BT" then return readPlayerBTStatValue() end
+    local config = {
+        FS = {GuiKey = "FS", Caption = "fist strength", Names = {fs = true, fiststrength = true, fist = true}},
+        MS = {GuiKey = "MS", Caption = "movement speed", Names = {ms = true, movementspeed = true, walkspeed = true}},
+        JF = {GuiKey = "JF", Caption = "jump force", Names = {jf = true, jumpforce = true, jumppower = true}},
+    }
+    local rule = config[statKey]
+    if not rule then return nil end
+    local playerGui = player:FindFirstChild("PlayerGui")
+    if playerGui then
+        local screenGui = playerGui:FindFirstChild("ScreenGui")
+        local menuFrame = screenGui and screenGui:FindFirstChild("MenuFrame")
+        local infoFrame = menuFrame and menuFrame:FindFirstChild("InfoFrame")
+        local statLabel = infoFrame and infoFrame:FindFirstChild(rule.GuiKey .. "Txt")
+        if statLabel and statLabel:IsA("TextLabel") then
+            local value = parseBTStatValue(statLabel.Text)
+            if value ~= nil then return value end
+        end
+        for _, descendant in ipairs(playerGui:GetDescendants()) do
+            if descendant:IsA("TextLabel") and #tostring(descendant.Text or "") < 100 then
+                local plain = string.lower(string.gsub(descendant.Text or "", "<[^>]+>", ""))
+                if string.find(plain, rule.Caption, 1, true) and string.find(plain, ":", 1, true) then
+                    local value = parseBTStatValue(descendant.Text)
+                    if value ~= nil then return value end
+                end
+            end
+        end
+    end
+    for _, containerName in ipairs({"leaderstats", "Stats", "Data", "PlayerStats", "Values"}) do
+        local container = player:FindFirstChild(containerName)
+        if container then
+            for _, descendant in ipairs(container:GetDescendants()) do
+                local lowerName = string.lower(descendant.Name or "")
+                local match = rule.Names[lowerName]
+                if not match then
+                    for alias in pairs(rule.Names) do
+                        if string.find(lowerName, alias, 1, true) then match = true break end
+                    end
+                end
+                if match then
+                    local rawValue
+                    if descendant:IsA("NumberValue") or descendant:IsA("IntValue") or descendant:IsA("StringValue") then
+                        rawValue = descendant.Value
+                    elseif descendant:IsA("TextLabel") or descendant:IsA("TextBox") then
+                        rawValue = descendant.Text
+                    end
+                    local value = parseBTStatValue(rawValue)
+                    if value ~= nil then return value end
+                end
+            end
+        end
+    end
+    for _, attributeName in ipairs(statKey == "FS" and {"FS", "FistStrength", "Fist Strength"}
+        or (statKey == "MS" and {"MS", "MovementSpeed", "Movement Speed"} or {"JF", "JumpForce", "Jump Force"})) do
+        local value = parseBTStatValue(player:GetAttribute(attributeName))
+        if value ~= nil then return value end
+    end
+    return nil
+end
+
 local function getBestBTWeightLevel(areaName)
     local btValue = readPlayerBTStatValue()
     if btValue == nil then return nil, nil, nil end
     local requirements = BT_CHAIN_REQUIREMENTS_BY_AREA[areaName]
     if type(requirements) ~= "table" then return nil, btValue, nil end
     local bestLevel = 0
-    for index, requirement in ipairs(requirements) do
-        if btValue >= requirement then bestLevel = index else break end
+    local bestRequired = math.max(requirements[1] or math.huge, BT_CHAIN_EQUIP_REQUIREMENTS[1] or 0)
+    for index, areaRequirement in ipairs(requirements) do
+        local equipRequirement = BT_CHAIN_EQUIP_REQUIREMENTS[index] or math.huge
+        local required = math.max(areaRequirement, equipRequirement)
+        if btValue >= required then
+            bestLevel = index
+            bestRequired = required
+        else
+            break
+        end
     end
-    return bestLevel, btValue, requirements[bestLevel > 0 and bestLevel or 1]
+    return bestLevel, btValue, bestRequired
 end
 
 local appliedWeightState = {}
@@ -1464,6 +1590,223 @@ local function equipmentFlowValid(character, movementSerial, equipmentSerial)
     return isCurrent() and player.Character == character and humanoid ~= nil and humanoid.Health > 0
         and (movementSerial == nil or ManualTweenState.Serial == movementSerial)
         and (equipmentSerial == nil or equipmentApplySerial == equipmentSerial)
+end
+
+LT.waitForTrainingWeightStat = function(statKey, character, movementSerial, equipmentSerial, timeout)
+    local deadline = os.clock() + math.clamp(tonumber(timeout) or 3.5, 0.5, 8)
+    local value = nil
+    repeat
+        if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+            return nil, "Stat check cancelled because the character or movement changed."
+        end
+        value = LT.readTrainingWeightStatValue(statKey)
+        if value ~= nil then return value end
+        task.wait(0.15)
+    until os.clock() >= deadline
+    return nil, statKey .. " could not be read from the game's visible Stats/Menu data; no weight selection was made."
+end
+
+LT.normalizeWeightMenuText = function(value)
+    local text = string.lower(tostring(value or ""))
+    text = string.gsub(text, "<[^>]+>", "")
+    text = string.gsub(text, "[%c%s%p_]+", "")
+    return text
+end
+
+LT.guiObjectIsVisible = function(object)
+    local node = object
+    while node and node ~= player do
+        if node:IsA("GuiObject") and not node.Visible then return false end
+        if node:IsA("ScreenGui") and not node.Enabled then return false end
+        node = node.Parent
+    end
+    local size = object.AbsoluteSize
+    return size.X >= 10 and size.Y >= 10
+end
+
+LT.findVisibleWeightOption = function(level)
+    local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:FindFirstChild("PlayerGui")
+    if not playerGui then return nil, "PlayerGui is unavailable." end
+
+    local targetText = "weight" .. tostring(level)
+    local candidates, seen = {}, {}
+    local function candidateMatches(button)
+        if LT.normalizeWeightMenuText(button.Name) == targetText then return true end
+        if button:IsA("TextButton") and LT.normalizeWeightMenuText(button.Text) == targetText then return true end
+        for _, child in ipairs(button:GetDescendants()) do
+            if (child:IsA("TextLabel") or child:IsA("TextButton"))
+                and LT.normalizeWeightMenuText(child.Text) == targetText then
+                return true
+            end
+        end
+        return false
+    end
+
+    for _, object in ipairs(playerGui:GetDescendants()) do
+        if object:IsA("GuiButton")
+            and not (gui and object:IsDescendantOf(gui))
+            and LT.guiObjectIsVisible(object)
+            and candidateMatches(object) then
+            if not seen[object] then
+                seen[object] = true
+                table.insert(candidates, object)
+            end
+        end
+    end
+
+    -- Prefer the deepest clickable button when a container button also contains
+    -- a nested Weight N button. Separate matching buttons remain ambiguous.
+    local pruned = {}
+    for _, candidate in ipairs(candidates) do
+        local containsMoreSpecific = false
+        for _, other in ipairs(candidates) do
+            if other ~= candidate and other:IsDescendantOf(candidate) then
+                containsMoreSpecific = true
+                break
+            end
+        end
+        if not containsMoreSpecific then
+            table.insert(pruned, candidate)
+        end
+    end
+    candidates = pruned
+
+    if #candidates == 1 then return candidates[1], nil end
+    if #candidates > 1 then
+        return nil, "More than one visible game button matches Weight " .. tostring(level) .. ". No click was sent to avoid selecting the wrong item."
+    end
+    return nil, "The game's visible Weight " .. tostring(level) .. " button has not appeared yet."
+end
+
+LT.sendNormalGameKey = function(keyName)
+    local keyCode = Enum.KeyCode[keyName]
+    if not keyCode then return false, "Unknown game control key: " .. tostring(keyName) end
+    local okService, virtualInput = pcall(function() return game:GetService("VirtualInputManager") end)
+    if not okService or not virtualInput or type(virtualInput.SendKeyEvent) ~= "function" then
+        return false, "VirtualInputManager keyboard input is unavailable. No RemoteEvent fallback will be used."
+    end
+
+    local downOk = pcall(function() virtualInput:SendKeyEvent(true, keyCode, false, game) end)
+    task.wait(0.08)
+    local upOk = false
+    for _ = 1, 3 do
+        upOk = pcall(function() virtualInput:SendKeyEvent(false, keyCode, false, game) end)
+        if upOk then break end
+        task.wait(0.05)
+    end
+    if not downOk or not upOk then
+        return false, "Could not confirm both key-down and key-up for game control " .. tostring(keyName) .. "."
+    end
+    return true
+end
+
+LT.clickNormalGameButton = function(button)
+    if not button or not button.Parent or not LT.guiObjectIsVisible(button) then
+        return false, "The game's weight option is no longer visible."
+    end
+    local okService, virtualInput = pcall(function() return game:GetService("VirtualInputManager") end)
+    if not okService or not virtualInput or type(virtualInput.SendMouseButtonEvent) ~= "function" then
+        return false, "VirtualInputManager mouse input is unavailable. No RemoteEvent fallback will be used."
+    end
+
+    local position, size = button.AbsolutePosition, button.AbsoluteSize
+    local x = math.floor(position.X + size.X * 0.5)
+    local y = math.floor(position.Y + size.Y * 0.5)
+    -- PlayerGui inherits GetGuiObjectsAtPosition from BasePlayerGui. Fail closed
+    -- when hit-testing is unavailable; never click based on an unverified coordinate.
+    local playerGui = player:FindFirstChildOfClass("PlayerGui") or player:FindFirstChild("PlayerGui")
+    if not playerGui or type(playerGui.GetGuiObjectsAtPosition) ~= "function" then
+        return false, "PlayerGui hit-testing is unavailable. No weight click was sent."
+    end
+    local stackOk, uiStack = pcall(function() return playerGui:GetGuiObjectsAtPosition(x, y) end)
+    if not stackOk or type(uiStack) ~= "table" or #uiStack == 0 then
+        return false, "Could not verify the topmost game UI element at the Weight option. No click was sent."
+    end
+    local topObject = uiStack[1]
+    local hitsTarget = topObject == button or (topObject and topObject:IsDescendantOf(button))
+    if not hitsTarget then
+        return false, "Another visible UI element covers the Weight option. No click was sent."
+    end
+    pcall(function()
+        if type(virtualInput.SendMouseMoveEvent) == "function" then
+            virtualInput:SendMouseMoveEvent(x, y, game)
+        end
+    end)
+    local downOk = pcall(function() virtualInput:SendMouseButtonEvent(x, y, 0, true, game) end)
+    task.wait(0.07)
+    local upOk = false
+    for _ = 1, 3 do
+        upOk = pcall(function() virtualInput:SendMouseButtonEvent(x, y, 0, false, game) end)
+        if upOk then break end
+        task.wait(0.05)
+    end
+    if not downOk or not upOk then
+        return false, "Could not confirm a complete left-click on the game's weight option."
+    end
+    return true
+end
+
+LT.selectWeightThroughGameControls = function(category, level, character, movementSerial, equipmentSerial)
+    local rule = WEIGHT_RULES[category]
+    if not rule or not rule.ControlKey then
+        return false, "No normal in-game weight-menu hotkey is configured for " .. tostring(category) .. ". PSY remains manual-only; no remote request was sent."
+    end
+    if LT.safetyPaused then return false, "Global Safety Pause is ON; weight selection was not attempted." end
+    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+        return false, "Weight selection cancelled because the character or movement changed."
+    end
+
+    local focusQueryOk, focusedTextBox = pcall(function() return UserInputService:GetFocusedTextBox() end)
+    if not focusQueryOk then
+        return false, "Could not confirm whether chat or a text field is focused. No game key was sent."
+    end
+    if focusedTextBox then
+        return false, "A text box is focused. Click outside chat/text fields before automatic weight selection; no key was sent."
+    end
+    local menuQueryOk, menuOpen = pcall(function() return GuiService.MenuIsOpen end)
+    if not menuQueryOk then
+        return false, "Could not confirm Roblox's system-menu state. No game key was sent."
+    end
+    if menuOpen then return false, "Roblox's system menu is open; weight selection was not attempted." end
+
+    local previousGuiEnabled = gui and gui.Enabled
+    local okRun, resultOk, resultMessage = xpcall(function()
+        -- Temporarily hide only Lucifer's Thrall so it cannot cover the game's own menu button.
+        if gui and gui.Parent then gui.Enabled = false end
+        local keyOk, keyMessage = LT.sendNormalGameKey(rule.ControlKey)
+        if not keyOk then return false, keyMessage end
+
+        local deadline = os.clock() + 3.0
+        local button, findMessage
+        repeat
+            if LT.safetyPaused then
+                return false, "Global Safety Pause was enabled while waiting for the game's menu; weight selection was cancelled."
+            end
+            if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                return false, "Weight selection cancelled while waiting for the game's menu."
+            end
+            button, findMessage = LT.findVisibleWeightOption(level)
+            if button or (findMessage and not string.find(findMessage, "has not appeared yet", 1, true)) then break end
+            task.wait(0.10)
+        until os.clock() >= deadline
+
+        if not button then return false, findMessage or "The requested game weight option did not appear." end
+        if LT.safetyPaused then return false, "Global Safety Pause was enabled before the weight click; selection was cancelled." end
+        if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+            return false, "Weight selection cancelled before clicking the game menu."
+        end
+        local clickOk, clickMessage = LT.clickNormalGameButton(button)
+        if not clickOk then return false, clickMessage end
+        task.wait(0.18)
+        if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+            return false, "Game menu click was sent, but the character or movement changed before verification."
+        end
+        return true, "Pressed game control " .. rule.ControlKey .. " and clicked Weight " .. tostring(level) .. " in the game's visible menu. Input sent; server-side activation is not exposed to this client."
+    end, debug.traceback)
+
+    if gui and gui.Parent then gui.Enabled = previousGuiEnabled == true end
+    if not okRun then return false, "In-game weight selection stopped safely: " .. tostring(resultOk) end
+    return resultOk == true, tostring(resultMessage or "Weight UI operation finished.")
 end
 
 local function getHeldTools(character)
@@ -1613,11 +1956,38 @@ end
 local function equipFinalTrainingToolForArea(area, character, movementSerial, equipmentSerial, weightOk)
     local group = area and area.Group
     local rule = group and WEIGHT_RULES[group]
-    if rule and rule.Tool and CONFIG[rule.EnabledKey] == true and weightOk == true then
-        local weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
-        if weightTool and weightTool.Parent == character then
-            return true, "Verified " .. rule.Tool .. " remains equipped for " .. rule.Label .. " training."
+    if rule and CONFIG[rule.EnabledKey] == true and weightOk == true then
+        local weightState = appliedWeightState[group]
+        if group == "BT" and weightState and weightState.Character == character
+            and weightState.Status == "NO_ELIGIBLE_WEIGHT" then
+            return equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
         end
+        if rule.Tool then
+            local weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
+            if not weightTool or weightTool.Parent ~= character then
+                return false, rule.Label .. " was selected in the game UI, but its expected Tool is not equipped."
+            end
+            local held = getHeldTools(character)
+            if #held == 1 and held[1] == weightTool then
+                return true, "Verified " .. rule.Tool .. " is the only equipped Tool after the game's Weight selection."
+            end
+            return false, rule.Label .. " is present but is not the only equipped Tool; no training-ready status was reported."
+        end
+        return true, "The selected " .. rule.Label .. " option was clicked through the game's own visible menu. Server-side activation remains unconfirmed."
+    end
+
+    if rule and CONFIG[rule.EnabledKey] == true and weightOk ~= true then
+        return false, rule.Label .. " is enabled but the game's normal weight selection was not verified. Training setup is blocked until you correct the weight in-game."
+    end
+
+    -- Do not use Humanoid:UnequipTools to silently alter a previous weight. If a
+    -- special weight remains equipped, ask the user to clear/switch it in the game's UI.
+    local familyState = LT.specialWeightState
+    local actualFamily = character and ((character:FindFirstChild("BTWeight") and "BT")
+        or (character:FindFirstChild("Fist Training2") and "FS"))
+    local oldFamily = actualFamily or (familyState.Character == character and familyState.ActiveFamily)
+    if oldFamily then
+        return false, "A previous " .. tostring(oldFamily) .. " weight remains active. Use the game's normal Weight menu to switch or clear it; the script will not manipulate the Tool directly."
     end
     return equipBaseTrainingTool(group, character, movementSerial, equipmentSerial)
 end
@@ -1631,100 +2001,219 @@ local function applyWeightSupportForArea(area, character, movementSerial, equipm
     character = character or player.Character
     local humanoid = character and character:FindFirstChildOfClass("Humanoid")
     if not character or not equipmentFlowValid(character, movementSerial, equipmentSerial) or not humanoid then
-        return false, "Cannot apply weight: character is not alive or this movement was cancelled."
+        return false, "Cannot select weight: character is not alive or this movement was cancelled."
+    end
+    if not rule.ControlKey then
+        return false, area.Group .. " has no confirmed in-game category key mapping. Select its weight manually; no RemoteEvent fallback is used."
     end
 
     local level = math.clamp(math.floor(tonumber(CONFIG[rule.LevelKey]) or 1), 1, rule.Max)
     local autoLevelNote = ""
+    local requiredNote = ""
+
+    -- BT AUTO is area-aware: choose only a chain the player's current BT stat and
+    -- the exact destination area both permit. This validation never sends a remote.
     if area.Group == "BT" and CONFIG.BT_WEIGHT_AUTO == true then
-        local bestLevel, btValue, areaRequirement = getBestBTWeightLevel(area.Name)
+        local bestLevel, btValue, areaRequirement
+        local statDeadline = os.clock() + 4.0
+        repeat
+            if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                return false, "BT Auto Best cancelled because the character or movement changed."
+            end
+            bestLevel, btValue, areaRequirement = getBestBTWeightLevel(area.Name)
+            if bestLevel ~= nil and btValue ~= nil then break end
+            task.wait(0.2)
+        until os.clock() >= statDeadline
         if bestLevel == nil then
             if btValue == nil then
-                return false, "Auto Best BT Weight could not read your current BT stat from the game's Menu/Stats UI. No guessed BTWeight_Request was sent. Turn AUTO off to choose a manual level."
+                return false, "Auto Best BT Weight could not read your current BT stat. No game key or click was sent."
             end
-            return false, "Auto Best BT Weight has no verified chain threshold for the selected BT area " .. tostring(area.Name) .. ". No guessed request was sent."
+            return false, "Auto Best BT Weight has no verified chain threshold for selected area " .. tostring(area.Name) .. ". No game key or click was sent."
         end
         if bestLevel < 1 then
-            -- Do not leave a previously held chain tool equipped if this character no
-            -- longer qualifies for Chain I in this specific BT area.
             local staleWeightTool = findToolInCharacterOrBackpack(character, rule.Tool)
             if staleWeightTool and staleWeightTool.Parent == character then
-                pcall(function() humanoid:UnequipTools() end)
-                task.wait(0.1)
-                if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
-                    return false, "BT chain cleanup cancelled because the character or movement changed."
-                end
+                return false, string.format("Your current BT chain is still equipped, but %.3g BT is below Chain I's %.3g requirement for %s. Remove it using the game's normal BT weight menu before training; no tool manipulation was attempted.", btValue, areaRequirement, area.Name)
             end
-            return true, string.format("Auto Best BT Weight: %.3g BT is below Chain I's %.3g requirement for %s. No chain request was sent.", btValue, areaRequirement, area.Name)
+            appliedWeightState[area.Group] = {
+                Character = character, Level = 0, ControlKey = rule.ControlKey,
+                Status = "NO_ELIGIBLE_WEIGHT", SelectedAt = os.clock(),
+            }
+            return true, string.format("Auto Best BT Weight: %.3g BT is below Chain I's %.3g requirement for %s. No chain selected; ordinary BT training tool will be used.", btValue, areaRequirement, area.Name)
         end
         level = math.clamp(bestLevel, 1, rule.Max)
         CONFIG.BT_WEIGHT_NUMBER = level
-        autoLevelNote = string.format("Auto-selected highest area-eligible Chain %d for %s from %.3g BT (requirement %.3g). ", level, area.Name, btValue, areaRequirement)
+        autoLevelNote = string.format("AUTO selected Chain %d for %s (%.3g BT; effective area/equip threshold %.3g). ", level, area.Name, btValue, areaRequirement)
         scheduleSaveConfig()
+        if refreshWeightRows then pcall(refreshWeightRows) end
+    elseif area.Group == "BT" then
+        local thresholds = BT_CHAIN_REQUIREMENTS_BY_AREA[area.Name]
+        local areaRequiredBT = thresholds and thresholds[level]
+        local equipRequiredBT = BT_CHAIN_EQUIP_REQUIREMENTS[level]
+        local requiredBT = areaRequiredBT and equipRequiredBT and math.max(areaRequiredBT, equipRequiredBT) or nil
+        if not requiredBT then
+            return false, "No verified Chain " .. tostring(level) .. " area/equip requirement is recorded for " .. tostring(area.Name) .. ". No game key or click was sent."
+        end
+        local btValue, readMessage = LT.waitForTrainingWeightStat("BT", character, movementSerial, equipmentSerial, 4.0)
+        if btValue == nil then return false, readMessage end
+        if btValue < requiredBT then
+            return false, string.format("Manual Chain %d is not eligible for %s: need %.3g BT (area %.3g; global equip %.3g), current %.3g BT. Lower the tier or turn AUTO BEST ON. No game key or click was sent.", level, area.Name, requiredBT, areaRequiredBT, equipRequiredBT, btValue)
+        end
+        requiredNote = string.format("Manual Chain %d eligibility verified (%.3g / %.3g BT; area %.3g; global equip %.3g). ", level, btValue, requiredBT, areaRequiredBT, equipRequiredBT)
+    elseif area.Group == "FS" then
+        local requiredFS = LT.FIST_DUMBBELL_REQUIREMENTS[level]
+        if not requiredFS then return false, "No verified FS dumbbell requirement exists for selected level " .. tostring(level) .. "." end
+        local fsValue, readMessage = LT.waitForTrainingWeightStat("FS", character, movementSerial, equipmentSerial, 4.0)
+        if fsValue == nil then return false, readMessage end
+        if fsValue < requiredFS then
+            return false, string.format("Fist Dumbbell %d is not eligible: need %.3g FS, current %.3g FS. No game key or click was sent.", level, requiredFS, fsValue)
+        end
+        requiredNote = string.format("Fist Dumbbell %d eligibility verified (%.3g / %.3g FS). ", level, fsValue, requiredFS)
+    elseif area.Group == "MS" or area.Group == "JF" then
+        local requirements = LT.LEG_WEIGHT_REQUIREMENTS[level]
+        if not requirements then return false, "No verified Leg Weight requirement exists for level " .. tostring(level) .. "." end
+        local msValue, msMessage = LT.waitForTrainingWeightStat("MS", character, movementSerial, equipmentSerial, 4.0)
+        if msValue == nil then return false, msMessage end
+        local jfValue, jfMessage = LT.waitForTrainingWeightStat("JF", character, movementSerial, equipmentSerial, 4.0)
+        if jfValue == nil then return false, jfMessage end
+        if msValue < requirements[1] or jfValue < requirements[2] then
+            return false, string.format("Leg Weight %d is not eligible: requires %.3g MS and %.3g JF; current %.3g MS / %.3g JF. No game key or click was sent.", level, requirements[1], requirements[2], msValue, jfValue)
+        end
+        requiredNote = string.format("Leg Weight %d eligibility verified (%.3g MS / %.3g JF). ", level, msValue, jfValue)
     end
+
+    local family = area.Group == "BT" and "BT" or (area.Group == "FS" and "FS" or nil)
+    local familyState = LT.specialWeightState
+    if familyState.Character ~= character then
+        familyState.Character = character
+        familyState.ActiveFamily = nil
+        familyState.ActiveGroup = nil
+        familyState.ActiveLevel = nil
+        familyState.LastFamily = nil
+        familyState.LastReleasedAt = nil
+        familyState.LastAppliedAt = nil
+    end
+
+    local heldBTWeight = character:FindFirstChild("BTWeight")
+    local heldFistWeight = character:FindFirstChild("Fist Training2")
+    local actualFamily = (heldBTWeight and "BT") or (heldFistWeight and "FS")
+    local previousFamily = actualFamily or familyState.ActiveFamily
+    local switchNote = ""
+    if family and previousFamily and previousFamily ~= family then
+        -- The game's own menu performs the family change. Wait from the last recorded
+        -- selection so the known SPTS family-switch cooldown is respected without
+        -- calling Humanoid:UnequipTools or manipulating weight Tools directly.
+        local lastActionAt = familyState.LastAppliedAt or familyState.LastReleasedAt
+        if lastActionAt then
+            local remaining = 2.0 - (os.clock() - lastActionAt)
+            if remaining > 0 then
+                local deadline = os.clock() + remaining + 0.2
+                while os.clock() < deadline do
+                    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                        return false, "Weight-family change cancelled because the character or movement changed."
+                    end
+                    task.wait(math.min(0.1, remaining))
+                    remaining = 2.0 - (os.clock() - lastActionAt)
+                    if remaining <= 0 then break end
+                end
+            end
+        end
+        switchNote = "Family change will be handled by the game's own weight menu. "
+    end
+
+    local okUi, uiMessage = LT.selectWeightThroughGameControls(area.Group, level, character, movementSerial, equipmentSerial)
+    if not okUi then return false, uiMessage end
+
+    -- Tool-backed FS/BT weights must be equipped by the game's UI click itself.
+    -- The script deliberately does not call Humanoid:EquipTool or a weight RemoteEvent.
     local weightTool = nil
     if rule.Tool then
-        weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
-        if not weightTool then
-            return false, rule.Label .. " is ON, but the required tool " .. rule.Tool .. " is not in Character/Backpack. No weight request was sent."
+        local equipDeadline = os.clock() + 3.0
+        local exactHeld = false
+        repeat
+            if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                return false, "Weight selection was clicked, but verification was cancelled because the character or movement changed."
+            end
+            weightTool = findToolInCharacterOrBackpack(character, rule.Tool)
+            local held = getHeldTools(character)
+            exactHeld = weightTool ~= nil and weightTool.Parent == character and #held == 1 and held[1] == weightTool
+            if exactHeld then break end
+            task.wait(0.08)
+        until os.clock() >= equipDeadline
+        if not exactHeld then
+            return false, uiMessage .. " The game's UI click did not result in " .. rule.Tool .. " becoming the only equipped Tool; training is not marked ready."
         end
-        if weightTool.Parent ~= character then
-            local okEquip, equipError = pcall(function() humanoid:EquipTool(weightTool) end)
-            if not okEquip then return false, "Could not equip " .. rule.Tool .. ": " .. tostring(equipError) end
-            local deadline = os.clock() + 1.2
+    else
+        -- When switching away from an FS/BT Tool-backed weight, verify the game UI
+        -- actually put the old Tool away; don't use Humanoid:UnequipTools as a shortcut.
+        if previousFamily then
+            local releaseDeadline = os.clock() + 1.5
             repeat
+                if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
+                    return false, "Weight-family verification cancelled because the character or movement changed."
+                end
+                if not character:FindFirstChild("BTWeight") and not character:FindFirstChild("Fist Training2") then break end
                 task.wait(0.08)
-                if not equipmentFlowValid(character, movementSerial, equipmentSerial) then return false, "Weight equip cancelled because the character or movement changed." end
-            until weightTool.Parent == character or os.clock() >= deadline
-            if weightTool.Parent ~= character then return false, "Could not verify " .. rule.Tool .. " in hand. No weight request was sent." end
+            until os.clock() >= releaseDeadline
+            if character:FindFirstChild("BTWeight") or character:FindFirstChild("Fist Training2") then
+                return false, uiMessage .. " The previous special weight is still equipped; use the game's own menu to switch it before training."
+            end
         end
     end
 
-    local previous = appliedWeightState[area.Group]
-    local alreadyApplied = previous and previous.Character == character and previous.Request == rule.Request and previous.Level == level
-    if alreadyApplied then
-        if not rule.Tool or (weightTool and weightTool.Parent == character) then
-            return true, rule.Label .. " " .. level .. " was already REQUESTED for this character in this session; server acceptance and actual activation are unconfirmed."
-        end
-    end
-
-    if not equipmentFlowValid(character, movementSerial, equipmentSerial) then
-        return false, "Weight request cancelled because the character or movement changed."
-    end
-    local remote = ReplicatedStorage:FindFirstChild("RemoteEvent")
-    if not remote or not remote:IsA("RemoteEvent") then
-        return false, "ReplicatedStorage.RemoteEvent is unavailable; " .. rule.Label .. " was not requested."
-    end
-    local okFire, fireError = pcall(function()
-        remote:FireServer({rule.Request, level})
-    end)
-    if not okFire then return false, "Could not send " .. rule.Request .. ": " .. tostring(fireError) end
     appliedWeightState[area.Group] = {
-        Character = character, Request = rule.Request, Level = level,
-        Status = "REQUESTED", RequestedAt = os.clock(),
+        Character = character, Level = level, ControlKey = rule.ControlKey,
+        Status = "IN_GAME_UI_INPUT_SENT", SelectedAt = os.clock(),
     }
-
-    local note = autoLevelNote .. rule.Label .. " " .. level .. " REQUEST SENT • UNCONFIRMED (tool verified where applicable; this client cannot confirm server acceptance or actual activation)."
-    if area.Group == "PSY" then
-        note = note .. " Note: the reference source has only a generic Leg Weight request; it does not document a PSY-specific weight bonus."
+    if family then
+        familyState.Character = character
+        familyState.ActiveFamily = family
+        familyState.ActiveGroup = area.Group
+        familyState.ActiveLevel = level
+        familyState.LastFamily = family
+        familyState.LastAppliedAt = os.clock()
+        familyState.LastReleasedAt = nil
+    elseif previousFamily then
+        familyState.Character = character
+        familyState.ActiveFamily = nil
+        familyState.ActiveGroup = area.Group
+        familyState.ActiveLevel = level
+        familyState.LastFamily = previousFamily
+        familyState.LastReleasedAt = os.clock()
+        familyState.LastAppliedAt = os.clock()
     end
+
+    local note = autoLevelNote .. requiredNote .. switchNote .. rule.Label .. " " .. level
+        .. " SELECTED THROUGH THE GAME UI • INPUT SENT, SERVER ACTIVATION NOT CONFIRMED. " .. uiMessage
+    if area.Group == "PSY" then note = note .. " PSY has no configured in-game control mapping and remains manual-only." end
     return true, note
 end
 
 local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     if not area or not area.Group then
-        local destinationKind = area and area.Name == "Previous Position" and "RETURN" or "NPC"
+        local destinationKind = area and area.Name == "Previous Position" and "RETURN"
+            or (area and area.Name == "BT Safe Retreat" and "BT RECOVERY" or "NPC")
         local detail = destinationKind == "RETURN"
             and "Previous-position recovery uses Natural Flight. No training tool or weight is applied."
-            or "NPC movement only. No training tool/weight is applied for NPC locations."
+            or (destinationKind == "BT RECOVERY" and "Temporary BT health retreat uses Natural Flight. Existing training tools and weights are left unchanged."
+                or "NPC movement only. No training tool/weight is applied for NPC locations.")
         LT.setEquipmentDashboard(destinationKind, area and area.Name or (destinationKind .. " destination"), "NOT APPLICABLE", "No training tool required", "No training weight applied", detail, C.sub)
         return true, destinationKind .. " destination: no training tool or weight applied."
     end
 
     local lockOwner = "arrival:" .. tostring(area.Name)
-    local lockToken = LT.acquireEquipmentLock(lockOwner)
+    local lockToken = nil
+    local lockDeadline = os.clock() + 10
+    repeat
+        if not equipmentFlowValid(character, movementSerial, nil) then
+            return false, "Arrival equipment setup cancelled because the character or movement changed while waiting for the equipment lock."
+        end
+        lockToken = LT.acquireEquipmentLock(lockOwner)
+        if lockToken then break end
+        task.wait(0.15)
+    until os.clock() >= lockDeadline
     if not lockToken then
-        return false, "Equipment is busy with " .. tostring(LT.EquipmentLock.Owner) .. "; this verification was not started."
+        return false, "Equipment remained busy with " .. tostring(LT.EquipmentLock.Owner) .. " for 10 seconds; retry EQUIP + VERIFY or TWEEN again."
     end
     local guard = LT.trainingAreaGuard
     local equipmentGuardToken = nil
@@ -1735,7 +2224,7 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
     end
 
     local okCall, resultOk, resultMessage = xpcall(function()
-        LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking weight...", "Position verified. Checking local equipment and optional weight request.", C.accent)
+        LT.setEquipmentDashboard(area.Group, area.Name, "VERIFYING", "Checking hotbar/tool...", "Checking in-game weight menu...", "Position verified. Checking local equipment and selecting any enabled weight through the game's normal controls.", C.accent)
         local group = area.Group
         if group ~= "FS" and group ~= "BT" and group ~= "PSY" and group ~= "MS" and group ~= "JF" then
             return true, "No training equipment mapping for " .. tostring(group) .. "."
@@ -1750,11 +2239,19 @@ local function equipTrainingToolsAfterArrival(area, character, movementSerial)
         local combined = toolMessage .. " " .. weightMessage
         local okFinal = okTool and okWeight
         local weightTextLower = string.lower(tostring(weightMessage))
-        local weightUnconfirmed = string.find(weightTextLower, "request sent", 1, true) ~= nil
-            or string.find(weightTextLower, "already requested", 1, true) ~= nil
+        local weightUnconfirmed = string.find(weightTextLower, "input sent", 1, true) ~= nil
+            or string.find(weightTextLower, "server activation not confirmed", 1, true) ~= nil
         local finalStatus = not okFinal and "CHECK FAILED"
-            or (weightUnconfirmed and "LOCAL TOOLS CHECKED • WEIGHT UNCONFIRMED" or "LOCAL CHECK PASSED")
-        LT.setEquipmentDashboard(area.Group, area.Name, finalStatus, toolMessage, weightMessage, combined .. " Server-side acceptance/stat gain is not confirmed by the client.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
+            or (weightUnconfirmed and "GAME UI INPUT SENT • ACTIVATION UNCONFIRMED" or "LOCAL CHECK PASSED")
+        if area.Group == "BT" and LT.btRecovery then
+            LT.btRecovery.EquipmentVerified = okFinal == true
+            if okFinal then
+                LT.btRecovery.EquipmentWarning = nil
+            else
+                LT.btRecovery.EquipmentWarning = combined
+            end
+        end
+        LT.setEquipmentDashboard(area.Group, area.Name, finalStatus, toolMessage, weightMessage, combined .. " The client can confirm input dispatch and local Tool state only; server-side weight activation/stat gain is not confirmed.", okFinal and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90))
         if not okTool then return false, "Weight: " .. tostring(weightMessage) .. " Training tool: " .. tostring(toolMessage) end
         if not okWeight then return false, toolMessage .. " Weight: " .. weightMessage end
         return true, combined
@@ -1776,19 +2273,9 @@ local function removeWeightToolForCategory(category, character)
     if not rule then
         return false, "No weight removal mapping is defined for " .. tostring(category) .. "."
     end
-    if not rule.Tool then
-        return false, rule.Label .. " has no verified off-request in the reference source. Stop its automatic requests here, then remove any already-active Leg Weight using the game's Weight menu."
-    end
-    character = character or player.Character
-    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-    local heldTool = character and character:FindFirstChild(rule.Tool)
-    if heldTool and heldTool:IsA("Tool") and humanoid then
-        local okUnequip, why = pcall(function() humanoid:UnequipTools() end)
-        if not okUnequip then return false, "Could not put away " .. rule.Tool .. ": " .. tostring(why) end
-        task.wait(0.15)
-        if heldTool.Parent == character then return false, rule.Tool .. " is still equipped." end
-    end
-    return true, rule.Label .. " tool put away."
+    -- The user supplied exact category and level controls, but did not specify a
+    -- normal in-game clear/unequip option. Do not guess a button or manipulate Tools.
+    return false, rule.Label .. " OFF stops future automatic selections. To remove an already active weight, open the game's own Weight menu and use its explicit clear/unequip control manually. No remote or direct Tool manipulation was used."
 end
 
 -- Temporary wall-clearance helper. Only the local character's BaseParts are changed;
@@ -1923,8 +2410,13 @@ LT.setGlobalSafetyPause = function(enabled, silent)
         local returnWasActive = ManualTweenState.TargetType == "RETURN"
             or ReturnState.Restoring == true or ReturnState.Tween ~= nil
         if returnWasActive then
-            ReturnState.CancelRequested = true
+            ReturnState.PendingPosition = (ManualTweenState.TargetType == "RETURN" and ManualTweenState.TargetPosition)
+                or ReturnState.PendingPosition or pendingReturnPosition
+            ReturnState.RestartAfterPause = ReturnState.PendingPosition ~= nil
+            ReturnState.Cancelled = false
+            ReturnState.CancelRequested = false
             ReturnState.Restoring = false
+            ReturnState.Status = "Paused by Global Safety Pause • return remains pending"
             if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
             ReturnState.Tween = nil
         end
@@ -1961,12 +2453,18 @@ LT.setGlobalSafetyPause = function(enabled, silent)
         LT.npcAutoManualPaused = pauseSnapshot.NpcPaused == true
         if not silent then pushLog("Global Safety Pause released. Automatic features may run again according to their individual toggles.") end
         local trainingGuardAllowsResume = not guard or (guard.Paused ~= true and guard.ManualPaused ~= true)
-        if trainingGuardAllowsResume and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and selectedTrainingArea
+        if trainingGuardAllowsResume and not ReturnState.SuppressTrainingGuard
+            and CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and selectedTrainingArea
             and requestAutoTweenTrainingArea then
             requestAutoTweenTrainingArea(selectedTrainingArea, "resumed after Global Safety Pause")
         elseif CONFIG.AUTO_TWEEN_NPC_ON_JOIN and not LT.npcAutoManualPaused
             and LT.requestAutoTweenNpc and LT.selectedNpcSpot then
             LT.requestAutoTweenNpc(LT.selectedNpcSpot, "resumed after Global Safety Pause")
+        end
+        if ReturnState.PendingPosition and CONFIG.AUTO_RETURN_POSITION then
+            ReturnState.RestartAfterPause = false
+            ReturnState.Status = "Resuming saved-position return"
+            if LT.resumePendingPreviousReturn then LT.resumePendingPreviousReturn() end
         end
         if pauseSnapshot.RejoinPending and CONFIG.AUTO_REJOIN and Rejoin and not Rejoin.RetryExhausted then
             Rejoin.Reason = pauseSnapshot.RejoinReason or Rejoin.Reason or "resumed after Global Safety Pause"
@@ -1991,6 +2489,12 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
     if LT.safetyPaused then
         statusTarget.Text = "Global Safety Pause is ON. Resume the system before moving."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
+        return false
+    end
+    if LT.btRecovery and LT.btRecovery.Busy
+        and targetType ~= "BT_RETREAT" and targetType ~= "BT_RESUME" then
+        statusTarget.Text = "BT HEALTH RECOVERY is active. Other travel waits until recovery finishes or is stopped."
+        statusTarget.TextColor3 = Color3.fromRGB(255, 190, 110)
         return false
     end
     if not isCurrent() or not area or typeof(area.Position) ~= "Vector3" then
@@ -2034,6 +2538,16 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
     local destination = area.Position
     local destinationType = targetType or (area.Group and "TRAINING" or "NPC")
     local distance = (destination - origin).Magnitude
+    if destinationType == "TRAINING" and area.Group == "BT" and LT.btRecovery then
+        local safe = LT.lastSafePosition
+        if safe and safe.PlaceId == game.PlaceId and type(safe.X) == "number" and type(safe.Y) == "number" and type(safe.Z) == "number" then
+            local previousSafe = Vector3.new(safe.X, safe.Y, safe.Z)
+            local outsideBT = LT.isOutsideAllBTAreas and LT.isOutsideAllBTAreas(previousSafe, 150)
+            if outsideBT and (os.time() - (safe.CapturedAt or 0)) <= 180 then
+                LT.btRecovery.PreviousSafePosition = previousSafe
+            end
+        end
+    end
     if distance <= AREA_ARRIVAL_RADIUS then
         statusTarget.Text = string.format("Already inside %s arrival radius (%.1f studs). Skipping flight and verifying...", area.Name, distance)
         statusTarget.TextColor3 = C.accent
@@ -2044,7 +2558,12 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
         if LT.refreshDashboard then LT.refreshDashboard() end
         activeMovementStatusLabel = nil
         task.spawn(function()
-            local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character)
+            local equipOk, equipMessage = true, "BT recovery will verify equipment after the return flight."
+            if destinationType ~= "BT_RETREAT" and destinationType ~= "BT_RESUME" then
+                equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character)
+            elseif destinationType == "BT_RETREAT" then
+                equipMessage = "BT health retreat point reached; existing equipment left unchanged."
+            end
             if isCurrent() and statusTarget.Parent and player.Character == character then
                 statusTarget.Text = (equipOk and "Already at " or "At destination, but verification failed: ") .. area.Name .. " • " .. equipMessage
                 statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
@@ -2058,7 +2577,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
         end)
         return true
     end
-    if distance > 20000 then
+    if distance > 20000 and destinationType ~= "RETURN" then
         statusTarget.Text = "Destination is too far away (20,000-stud safety limit)."
         statusTarget.TextColor3 = Color3.fromRGB(255, 170, 90)
         activeMovementStatusLabel = nil
@@ -2262,7 +2781,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
             pushLog("Flight controls engaged for " .. area.Name .. " (" .. tostring(routeMode) .. ").")
 
             local startedAt = os.clock()
-            local hardTimeout = math.clamp(distance / 12 + 180, 240, 1200)
+            local hardTimeout = destinationType == "RETURN"
+                and math.clamp(distance / 12 + 180, 240, 21600)
+                or math.clamp(distance / 12 + 180, 240, 1200)
             local bestDistance = (flightTargetPosition - root.Position).Magnitude
             local bestGoalDistance = (destination - root.Position).Magnitude
             local lastProgressAt = os.clock()
@@ -2284,6 +2805,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
             local noclipPulseCount = 0
             local lastNoclipAt = 0
             local noclipPulseDuration = 1.7
+            local returnSlowApproachActive = false
+            local returnSlowApproachDistance = 45
+            local returnSlowApproachReleaseDistance = 60
             local lastPlayerSafetyCheckAt = 0
             local playerSafetyPausedSince = nil
             local playerSafetyClearSince = nil
@@ -2304,10 +2828,10 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 if now - lastPlayerSafetyCheckAt >= 0.3 then
                     lastPlayerSafetyCheckAt = now
                     local playerNear, nearbyName = false, nil
-                    if destinationType == "RETURN" then
-                        playerNear, nearbyName = LT.isPlayerNearRoute(root.Position, 80)
-                    elseif LT.isPlayerNearRouteSegment then
+                    if LT.isPlayerNearRouteSegment then
                         playerNear, nearbyName = LT.isPlayerNearRouteSegment(root.Position, flightTargetPosition, playerSafetyRadius)
+                    else
+                        playerNear, nearbyName = LT.isPlayerNearRoute(root.Position, playerSafetyRadius)
                     end
                     if playerNear then
                         if not playerSafetyPausedSince then
@@ -2323,7 +2847,7 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                         playerSafetyClearSince = nil
                         lastProgressAt = now
                         lastInputRefreshAt = now
-                        if now - playerSafetyPausedSince >= playerSafetyMaxPause then
+                        if destinationType ~= "RETURN" and now - playerSafetyPausedSince >= playerSafetyMaxPause then
                             error("Player safety pause exceeded 20 seconds because the route remained crowded. Flight stopped without passing through the player.")
                         end
                     elseif playerSafetyPausedSince then
@@ -2352,10 +2876,9 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                         end
                     end
                 end
-                if destinationType == "RETURN" and LT.isPlayerNearRoute
-                    and LT.isPlayerNearRoute(root.Position, 80) then
-                    error("Previous-position return stopped: another player entered the 80-stud movement safety radius.")
-                end
+                -- RETURN uses the same route-corridor pause as other flight modes. It
+                -- never aborts solely because another player is nearby; it waits for the
+                -- corridor to clear, rebuilds the route, and continues.
                 if ManualTweenState.NoclipOriginal and ManualTweenState.NoclipUntil and now >= ManualTweenState.NoclipUntil then
                     LT.restoreTemporaryMovementNoclip("emergency wall-clearance window ended")
                     statusTarget.Text = "WALL CLEARANCE ENDED • normal collisions restored • continuing route..."
@@ -2457,6 +2980,22 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
 
                 local pointDistance = (flightTargetPosition - root.Position).Magnitude
                 local goalDistance = (destination - root.Position).Magnitude
+                if destinationType == "RETURN" then
+                    if goalDistance <= returnSlowApproachDistance and not returnSlowApproachActive then
+                        if not sendNaturalFlightKey("Control", true) then
+                            error("Could not engage the game's Control slow-approach input near the saved position.")
+                        end
+                        returnSlowApproachActive = true
+                        statusTarget.Text = "SLOW APPROACH • holding Control near your saved position."
+                        statusTarget.TextColor3 = C.accent
+                        pushLog("Return slow-approach engaged with the game's Control input.")
+                    elseif goalDistance >= returnSlowApproachReleaseDistance and returnSlowApproachActive then
+                        if not sendNaturalFlightKey("Control", false) then
+                            forceReleaseNaturalFlightKey("Control")
+                        end
+                        returnSlowApproachActive = false
+                    end
+                end
                 local tolerance = waypointIndex >= #route and AREA_ARRIVAL_RADIUS or 12
                 if pointDistance <= tolerance then
                     if waypointIndex >= #route then break end
@@ -2593,8 +3132,13 @@ startSelectedAreaTween = function(area, requestedStatusLabel, autoStarted, targe
                 local finalDistance = finalRoot and (finalRoot.Position - destination).Magnitude or math.huge
                 if finalDistance <= AREA_ARRIVAL_RADIUS then
                     -- RETURN uses this verifier only to update the dashboard to NOT APPLICABLE;
-                    -- its no-Group branch never equips tools or sends weight requests.
-                    local equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
+                    -- its no-Group branch never equips tools or selects weights.
+                    local equipOk, equipMessage = true, "BT recovery will verify equipment after the return flight."
+                    if destinationType ~= "BT_RETREAT" and destinationType ~= "BT_RESUME" then
+                        equipOk, equipMessage = equipTrainingToolsAfterArrival(area, character, serial)
+                    elseif destinationType == "BT_RETREAT" then
+                        equipMessage = "BT retreat complete; existing equipment left unchanged."
+                    end
                     statusTarget.Text = (destinationType == "RETURN" and "RETURNED • " or "ARRIVED • ") .. area.Name .. " • " .. equipMessage
                     statusTarget.TextColor3 = equipOk and Color3.fromRGB(120, 220, 155) or Color3.fromRGB(255, 170, 90)
                     LT.dashboardState.Movement = destinationType == "RETURN" and "Returned to previous position" or "Arrived"
@@ -3013,19 +3557,20 @@ setAutoRejoin = makeToggleRow(safetyCard, 30, "↻", "Auto Rejoin", "Retries joi
     end
     saveConfig()
 end)
-local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previous Position", "After a server hop, returns with Natural Flight only when the saved spot and route pass safety checks. Starts OFF.", CONFIG.AUTO_RETURN_POSITION, function(value)
+local setReturnPosition = makeToggleRow(safetyCard, 80, "↶", "Return to Previous Position", "After a server hop, keeps retrying Natural Flight toward your last safe saved position. Nearby players and temporary map obstruction cause a wait/replan, not a silent skip. Starts OFF.", CONFIG.AUTO_RETURN_POSITION, function(value)
     CONFIG.AUTO_RETURN_POSITION = value == true
     if value then
         ReturnState.Cancelled = false
         ReturnState.CancelRequested = false
+        ReturnState.Completed = false
         pushLog("Previous-position return enabled for the next eligible server transfer.")
     else
-        ReturnState.CancelRequested = true
-        if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
+        LT.cancelPendingPreviousReturn("Return Position toggle turned OFF")
+        ReturnState.SuppressTrainingGuard = false
         if ManualTweenState.TargetType == "RETURN" and stopSelectedAreaTween then
             stopSelectedAreaTween("Previous-position return disabled by user.", false)
         end
-        pushLog("Previous-position return disabled; any active return is stopping.")
+        pushLog("Previous-position return disabled; pending and active return requests were cancelled.")
     end
     saveConfig()
 end)
@@ -3146,8 +3691,20 @@ for index, area in ipairs(TRAINING_AREAS) do
     local rowButton = make("TextButton", {Name = "TrainingArea_" .. tostring(index), LayoutOrder = index, Size = UDim2.new(1, -4, 0, 29), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "  " .. area.Name .. "    •    " .. area.Group, TextColor3 = C.text, TextSize = 9, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, areaList)
     round(rowButton, 7)
     rowButton.Activated:Connect(function()
+        if LT.btRecovery and LT.btRecovery.Busy and LT.btRecovery.TargetArea ~= area then
+            LT.btRecovery.CancelRequested = true
+            LT.btRecovery.WorkerSerial += 1
+            LT.btRecovery.Busy = false
+            LT.btRecovery.WorkerRunning = false
+            LT.btRecovery.Phase = "CANCELLED"
+            LT.btRecovery.Status = "CANCELLED • selected training area changed"
+            if ManualTweenState.TargetType == "BT_RETREAT" or ManualTweenState.TargetType == "BT_RESUME" then
+                stopSelectedAreaTween("BT recovery cancelled because the selected area changed.", true)
+            end
+        end
         selectedTrainingArea = area
         CONFIG.SELECTED_TRAINING_AREA = area.Name
+        ReturnState.SuppressTrainingGuard = false
         if LT.trainingAreaGuard then
             LT.trainingAreaGuard.OutsideSince = nil
             LT.trainingAreaGuard.LastTargetName = area.Name
@@ -3177,7 +3734,7 @@ end))
 refreshAreaFilterButtons()
 refreshAreaRows()
 
-local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 258), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
+local tweenControlsCard = make("Frame", {LayoutOrder = 3, Size = UDim2.new(1, 0, 0, 312), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, autoTweenContent)
 round(tweenControlsCard, 14)
 border(tweenControlsCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 9), Size = UDim2.new(1, -26, 0, 15), BackgroundTransparency = 1, Text = "MOVEMENT CONTROLS", TextColor3 = C.text, TextSize = 10, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
@@ -3204,11 +3761,17 @@ naturalFlightToggleButton.Activated:Connect(function()
     end
 end)
 tweenSelectedButton.Activated:Connect(function()
+    if LT.btRecovery and LT.btRecovery.Busy then
+        tweenStatusLabel.Text = "BT HEALTH RECOVERY is active. Press STOP to cancel it before starting another destination."
+        tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 190, 110)
+        return
+    end
     if LT.safetyPaused then
         tweenStatusLabel.Text = "Global Safety Pause is ON. Resume the system from DIAGNOSTICS first."
         tweenStatusLabel.TextColor3 = Color3.fromRGB(255, 170, 90)
         return
     end
+    ReturnState.SuppressTrainingGuard = false
     if LT.trainingAreaGuard then
         LT.trainingAreaGuard.ManualPaused = false
         LT.trainingAreaGuard.ManualPauseReason = nil
@@ -3219,6 +3782,20 @@ tweenSelectedButton.Activated:Connect(function()
     if startSelectedAreaTween then startSelectedAreaTween(selectedTrainingArea) end
 end)
 stopSelectedButton.Activated:Connect(function()
+    if LT.btRecovery and LT.btRecovery.Busy then
+        LT.btRecovery.CancelRequested = true
+        LT.btRecovery.WorkerSerial += 1
+        LT.btRecovery.Busy = false
+        LT.btRecovery.WorkerRunning = false
+        LT.btRecovery.Phase = "STOPPED"
+        LT.btRecovery.Status = "STOPPED • BT recovery cancelled by user"
+        LT.btRecovery.TargetArea = nil
+        LT.btRecovery.RetreatPosition = nil
+        pushLog("BT Health Recovery cancelled by STOP.")
+    end
+    if ReturnState.WorkerRunning or ManualTweenState.TargetType == "RETURN" then
+        LT.cancelPendingPreviousReturn("Training STOP button")
+    end
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.") end
     -- STOP is an explicit request not to auto-return. The toggle remains ON but its
     -- stay-at-area monitor pauses until the user re-enables it or selects another area.
@@ -3282,6 +3859,7 @@ end
 setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO TWEEN SELECTED AREA", "ON: TWEEN there now, return if you drift away, retarget when you select another area, and resume after rejoin. STOP pauses auto-return; OFF disables it.", CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN, function(value)
     CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN = value
     if value then
+        ReturnState.SuppressTrainingGuard = false
         LT.trainingAreaGuard.Paused = LT.safetyPaused == true
         LT.trainingAreaGuard.ManualPaused = false
         LT.trainingAreaGuard.ManualPauseReason = nil
@@ -3308,6 +3886,7 @@ setAutoTweenTrainingOnJoin = makeToggleRow(tweenControlsCard, 122, "↻", "AUTO 
         saveConfig() -- persist the destination + ON state before movement begins
         if not LT.safetyPaused and requestAutoTweenTrainingArea then requestAutoTweenTrainingArea(selectedTrainingArea, "enabled") end
     else
+        ReturnState.SuppressTrainingGuard = false
         LT.trainingAreaGuard.Paused = false
         LT.trainingAreaGuard.OutsideSince = nil
         autoTweenJoinPending = false
@@ -3338,10 +3917,34 @@ LT.setSafeFlightMode = makeToggleRow(tweenControlsCard, 170, "盾", "STRICT SAFE
     saveConfig()
 end)
 
-LT.returnDistanceLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 225), Size = UDim2.new(1, -112, 0, 25), BackgroundTransparency = 1, Text = "AUTO-RETURN DISTANCE  •  " .. tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) .. " STUDS", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
-LT.returnDistanceMinus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -78, 0, 221), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "−", TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, tweenControlsCard)
-LT.returnDistanceValue = make("TextLabel", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -43, 0, 226), Size = UDim2.fromOffset(28, 14), BackgroundTransparency = 1, Text = tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE), TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Center}, tweenControlsCard)
-LT.returnDistancePlus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 221), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, tweenControlsCard)
+LT.setBTHealthRecovery = makeToggleRow(tweenControlsCard, 215, "♥", "BT HEALTH RECOVERY", "ON: retreat at 80% HP or after rapid damage; wait for verified full HP, then return to this BT area.", CONFIG.BT_HEALTH_RECOVERY_ENABLED, function(value)
+    CONFIG.BT_HEALTH_RECOVERY_ENABLED = value == true
+    LT.btRecovery.Enabled = value == true
+    if value then
+        LT.btRecovery.CancelRequested = false
+        LT.btRecovery.Status = "ARMED • watching selected BT area"
+        pushLog("BT Health Recovery enabled. It only activates while near the selected BT training area.")
+    else
+        LT.btRecovery.CancelRequested = true
+        LT.btRecovery.WorkerSerial += 1
+        LT.btRecovery.Busy = false
+        LT.btRecovery.WorkerRunning = false
+        LT.btRecovery.Phase = "DISABLED"
+        LT.btRecovery.Status = "OFF • automatic BT retreat disabled"
+        if ManualTweenState.TargetType == "BT_RETREAT" or ManualTweenState.TargetType == "BT_RESUME" then
+            stopSelectedAreaTween("BT Health Recovery disabled by user.", true)
+        end
+        pushLog("BT Health Recovery disabled by user. Any active BT recovery movement was stopped.")
+    end
+    saveConfig()
+    if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+    if LT.refreshMinimizedStatus then LT.refreshMinimizedStatus() end
+end)
+
+LT.returnDistanceLabel = make("TextLabel", {Position = UDim2.fromOffset(13, 278), Size = UDim2.new(1, -112, 0, 25), BackgroundTransparency = 1, Text = "AUTO-RETURN DISTANCE  •  " .. tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) .. " STUDS", TextColor3 = C.text, TextSize = 8, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left}, tweenControlsCard)
+LT.returnDistanceMinus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -78, 0, 274), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "−", TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, tweenControlsCard)
+LT.returnDistanceValue = make("TextLabel", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -43, 0, 279), Size = UDim2.fromOffset(28, 14), BackgroundTransparency = 1, Text = tostring(CONFIG.AUTO_TWEEN_RETURN_DISTANCE), TextColor3 = C.accent, TextSize = 9, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Center}, tweenControlsCard)
+LT.returnDistancePlus = make("TextButton", {AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -13, 0, 274), Size = UDim2.fromOffset(24, 24), BackgroundColor3 = C.btnIdle, BorderSizePixel = 0, AutoButtonColor = false, Text = "+", TextColor3 = C.accent, TextSize = 14, Font = Enum.Font.GothamBlack}, tweenControlsCard)
 round(LT.returnDistanceMinus, 6); round(LT.returnDistancePlus, 6)
 LT.changeAutoReturnDistance = function(delta)
     CONFIG.AUTO_TWEEN_RETURN_DISTANCE = math.clamp((tonumber(CONFIG.AUTO_TWEEN_RETURN_DISTANCE) or 8) + delta, 7, 40)
@@ -3450,6 +4053,9 @@ npcTweenButton.Activated:Connect(function()
     end
 end)
 npcStopButton.Activated:Connect(function()
+    if ReturnState.WorkerRunning or ManualTweenState.TargetType == "RETURN" then
+        LT.cancelPendingPreviousReturn("NPC STOP button")
+    end
     if stopSelectedAreaTween then stopSelectedAreaTween("Stopped by user.", false, npcTweenStatusLabel) end
     if CONFIG.AUTO_TWEEN_NPC_ON_JOIN then
         LT.npcAutoManualPaused = true
@@ -3527,13 +4133,13 @@ end)
 end -- NPC page scope
 
 do
--- WEIGHTS page: separate per-training toggles; remote names, tool names and level limits
--- are copied from the user's 12K-line RYU Hub source. No background farming loop is added.
+-- WEIGHTS page: separate per-training toggles. Weight selection uses the game's visible
+-- category hotkeys and Weight N buttons; no weight RemoteEvent or weight-specific farming loop is added.
 local weightInfoCard = make("Frame", {LayoutOrder = 1, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.15, BorderSizePixel = 0}, weightsContent)
 round(weightInfoCard, 14)
 border(weightInfoCard)
 make("TextLabel", {Position = UDim2.fromOffset(13, 8), Size = UDim2.new(1, -26, 0, 16), BackgroundTransparency = 1, Text = "PER-TRAINING WEIGHT SUPPORT", TextColor3 = C.accent, TextSize = 10, Font = Enum.Font.GothamBlack, TextXAlignment = Enum.TextXAlignment.Left}, weightInfoCard)
-make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 48), BackgroundTransparency = 1, Text = "Turn a category ON, then use TWEEN in TRAINING AREAS. BT defaults to AUTO BEST: it reads your BT stat and selects the highest chain (1-4) eligible for that exact BT area; too-heavy chains give no gain. Switch AUTO off and use +/− for manual. FS uses Fist Weight (1-7); PSY/MS/JF use generic Leg Weight (1-9).", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightInfoCard)
+make("TextLabel", {Position = UDim2.fromOffset(13, 27), Size = UDim2.new(1, -26, 0, 48), BackgroundTransparency = 1, Text = "Turn a category ON, then TWEEN to its area. The game menu uses 4 for Walkspeed/Jump Force, 5 for BT, and 6 for Fist; the script then clicks the uniquely identified Weight N button. BT AUTO chooses the highest Chain I-IV allowed by your BT stat and exact area. If the menu/button is missing, ambiguous, covered, or text input is focused, selection fails closed. No weight RemoteEvent is sent; automated input is not a guarantee against game moderation.", TextColor3 = C.sub, TextSize = 8, Font = Enum.Font.Gotham, TextWrapped = true, TextXAlignment = Enum.TextXAlignment.Left, TextYAlignment = Enum.TextYAlignment.Top}, weightInfoCard)
 
 local weightRows = {}
 local weightsStatusLabel = nil
@@ -3681,11 +4287,11 @@ local function makeWeightControlRow(order, category, symbol, title, description)
     table.insert(weightRows, {Category = category, LevelLabel = levelLabel, ToggleButton = toggleButton, AutoButton = autoButton})
 end
 
-makeWeightControlRow(2, "FS", "🏋", "FIST STRENGTH • FIST WEIGHT", "FistWeight_Request • level 1-7 • requires the Fist Training2 tool while active.")
-makeWeightControlRow(3, "BT", "⛓", "BODY TOUGHNESS • BT WEIGHT", "AUTO picks the highest chain your BT qualifies for in the selected area; area thresholds differ, and a chain that is too heavy gives no gain. Plus/minus sets a manual tier.")
-makeWeightControlRow(4, "PSY", "🧠", "PSYCHIC POWER • LEG WEIGHT", "EquipWeight_Request • level 1-9 • generic request only; no PSY-specific effect is documented in the source.")
-makeWeightControlRow(5, "MS", "🏃", "MOVEMENT SPEED • LEG WEIGHT", "EquipWeight_Request • level 1-9 • shares the Leg Weight level with PSY and JF.")
-makeWeightControlRow(6, "JF", "↟", "JUMP FORCE • LEG WEIGHT", "EquipWeight_Request • level 1-9 • shares the Leg Weight level with PSY and MS.")
+makeWeightControlRow(2, "FS", "🏋", "FIST STRENGTH • FIST DUMBBELL", "Uses the game's normal control 6, then clicks the exact Weight 1-7 option. Requires enough FS and local tool verification.")
+makeWeightControlRow(3, "BT", "⛓", "BODY TOUGHNESS • BT WEIGHT", "Uses the game's normal control 5, then clicks Weight 1-4. AUTO selects the highest Chain eligible for both your BT stat and selected area; no direct weight remote is used.")
+makeWeightControlRow(4, "PSY", "🧠", "PSYCHIC POWER • LEG WEIGHT", "Manual only. No normal in-game category hotkey for PSY was provided, so the script will not guess or send a remote request.")
+makeWeightControlRow(5, "MS", "🏃", "MOVEMENT SPEED • LEG WEIGHT", "Uses the game's normal control 4, then clicks the exact Leg Weight 1-9 option after checking MS and JF requirements.")
+makeWeightControlRow(6, "JF", "↟", "JUMP FORCE • LEG WEIGHT", "Uses the game's normal control 4, then clicks the exact Leg Weight 1-9 option after checking MS and JF requirements.")
 
 local weightToolCard = make("Frame", {LayoutOrder = 7, Size = UDim2.new(1, 0, 0, 82), BackgroundColor3 = C.card, BackgroundTransparency = 0.2, BorderSizePixel = 0}, weightsContent)
 round(weightToolCard, 12)
@@ -3720,7 +4326,7 @@ LT.equipmentCheckButton.Activated:Connect(function()
         LT.setEquipmentDashboard(selected.Group, selected.Name, "POSITION NOT VERIFIED", "Not checked", "Not checked", "You are not inside the selected area's " .. tostring(AREA_ARRIVAL_RADIUS) .. "-stud arrival radius. TWEEN there first; no equipment request was sent.", Color3.fromRGB(255, 170, 90))
         return
     end
-    LT.setEquipmentDashboard(selected.Group, selected.Name, "VERIFYING", "Checking...", "Checking...", "Checking the selected area's training tool and optional weight request.", C.accent)
+    LT.setEquipmentDashboard(selected.Group, selected.Name, "VERIFYING", "Checking...", "Checking game Weight menu...", "Checking the selected area's training tool and optional in-game weight selection.", C.accent)
     task.spawn(function()
         local okCheck, message = equipTrainingToolsAfterArrival(selected, character, nil)
         if isCurrent() then
@@ -3817,9 +4423,25 @@ local function hopFailed(reason, serial, transferToken)
 end
 local function doHop(reason)
     if LT.safetyPaused or not isCurrent() or autoTweenJoinPending or ManualTweenState.Active or ManualTweenState.Planning
+        or (LT.btRecovery and LT.btRecovery.Busy)
+        or (CONFIG.AUTO_RETURN_POSITION and (ReturnState.WorkerRunning or ReturnState.PendingPosition))
         or Hop.Busy or (Rejoin and (Rejoin.Running or Rejoin.Requested))
         or LT.isTransferBusy() or (os.clock() - Hop.LastAt) < (Hop.Cooldown or 10) then
         return false
+    end
+    -- When Return Position is enabled, never initiate our own server hop unless a
+    -- recent safe snapshot exists. Otherwise there would be nothing reliable to return to.
+    local returnSnapshot = nil
+    if CONFIG.AUTO_RETURN_POSITION then
+        local okCapture, captured = pcall(function()
+            return captureReturnPosition and captureReturnPosition() or nil
+        end)
+        if okCapture then returnSnapshot = captured end
+        if type(returnSnapshot) ~= "table" then
+            Hop.LastAt = os.clock() -- throttle repeated refusals while a player remains inside the radius
+            pushLog("Auto Hop withheld: Return Position is ON, but no recent grounded safe snapshot is available.")
+            return false
+        end
     end
     local transferToken = LT.acquireTransferLock("hop")
     if not transferToken then return false end
@@ -3828,14 +4450,6 @@ local function doHop(reason)
     Hop.Serial += 1
     local serial, originJob = Hop.Serial, tostring(game.JobId or "")
     Hop.LastAt = os.clock()
-    local returnSnapshot = nil
-    if CONFIG.AUTO_RETURN_POSITION and captureReturnPosition then
-        local okCapture, captured = pcall(captureReturnPosition)
-        if okCapture then returnSnapshot = captured end
-        if not returnSnapshot then
-            pushLog("Auto Return Position is ON, but no recent grounded safe position is verified; this hop will not save an unsafe airborne location.")
-        end
-    end
     pushLog("Nearby player detected: " .. tostring(reason) .. ". Selecting another server...")
     task.delay(45, function()
         if isCurrent() and Hop.Busy and Hop.Serial == serial and tostring(game.JobId or "") == originJob then
@@ -3845,7 +4459,15 @@ local function doHop(reason)
     task.spawn(function()
         local okPick, serverId = pcall(pickOtherServer)
         if not isCurrent() or not Hop.Busy or serial ~= Hop.Serial then return end
-        queueAutoExecute("nearby server hop", returnSnapshot)
+        local queueOk = queueAutoExecute("nearby server hop", returnSnapshot)
+        if CONFIG.AUTO_RETURN_POSITION and not queueOk then
+            Hop.Busy = false
+            if Hop.TransferToken == transferToken then Hop.TransferToken = nil end
+            LT.releaseTransferLock("hop", transferToken)
+            autoExecQueued = false
+            pushLog("Auto Hop cancelled: Return Position is ON, but the executor did not confirm a teleport queue. No server transfer was started.")
+            return
+        end
         local okTeleport, err
         if okPick and serverId then
             Hop.Recent[serverId] = os.time()
@@ -3897,9 +4519,35 @@ requestRejoin = function(reason)
                     attempt += 1
                     local originJob = tostring(game.JobId or "")
                     pushLog("Auto Rejoin attempt " .. tostring(attempt) .. ": " .. Rejoin.Reason)
-                    queueAutoExecute("auto rejoin")
+                    local returnSnapshot = nil
+                    if CONFIG.AUTO_RETURN_POSITION then
+                        local okCapture, captured = pcall(function()
+                            return captureReturnPosition and captureReturnPosition() or nil
+                        end)
+                        if okCapture then returnSnapshot = captured end
+                        if type(returnSnapshot) ~= "table" then
+                            LT.releaseTransferLock("rejoin", transferToken)
+                            if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
+                            Rejoin.Requested = false
+                            Rejoin.RetryExhausted = true
+                            Rejoin.Reason = "Return Position is ON, but no recent grounded safe snapshot is available. To allow an untracked rejoin, turn Return Position OFF, then reset Auto Rejoin OFF/ON."
+                            pushLog("Auto Rejoin withheld: no safe saved position is available; no server transfer was started.")
+                            break
+                        end
+                    end
+                    local queueOk = queueAutoExecute("auto rejoin", returnSnapshot)
+                    if CONFIG.AUTO_RETURN_POSITION and not queueOk then
+                        LT.releaseTransferLock("rejoin", transferToken)
+                        if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
+                        Rejoin.Requested = false
+                        Rejoin.RetryExhausted = true
+                        Rejoin.Reason = "Return Position is ON, but queue_on_teleport was unavailable or rejected. To allow an untracked rejoin, turn Return Position OFF, then reset Auto Rejoin OFF/ON."
+                        pushLog("Auto Rejoin withheld: teleport queue was unavailable or rejected; no server transfer was started.")
+                        break
+                    end
                     local okTeleport, err = pcall(function() TeleportService:Teleport(game.PlaceId, player) end)
                     if not okTeleport then
+                        autoExecQueued = false
                         LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
                         LT.releaseTransferLock("rejoin", transferToken)
                         if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
@@ -3910,6 +4558,7 @@ requestRejoin = function(reason)
                             if isCurrent() and LT.TransferLock.Owner == "rejoin"
                                 and LT.TransferLock.Generation == transferToken
                                 and tostring(game.JobId or "") == originJob then
+                                autoExecQueued = false
                                 LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
                                 LT.releaseTransferLock("rejoin", transferToken)
                                 if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
@@ -3935,6 +4584,7 @@ requestRejoin = function(reason)
                         if tostring(game.JobId or "") == originJob and elapsed >= 45 then
                             -- Timeout means this attempt did not complete; clear the lock even
                             -- if Roblox had emitted Started but never changed servers.
+                            autoExecQueued = false
                             LT.TransferLock.FailureFenceUntil = math.max(LT.TransferLock.FailureFenceUntil or 0, os.clock() + 5)
                             LT.releaseTransferLock("rejoin", transferToken)
                             if Rejoin.TransferToken == transferToken then Rejoin.TransferToken = nil end
@@ -4017,9 +4667,8 @@ track(TeleportService.TeleportInitFailed:Connect(function(failedPlayer, result, 
             requestRejoin("external teleport init failed: " .. tostring(message or result))
         end
     end
-    task.delay(1, function()
-        if isCurrent() and not LT.safetyPaused then queueAutoExecute("retry after failed teleport") end
-    end)
+    -- Do not queue a loader after a failed transfer. The next real hop/rejoin
+    -- captures and queues a fresh snapshot immediately before requesting teleport.
 end))
 track(player.OnTeleport:Connect(function(state, placeId)
     if not isCurrent() then return end
@@ -4199,98 +4848,805 @@ local function isSavedGroundLocationClear(targetPosition)
         return false, "the saved position is above non-collidable geometry"
     end
 
-    local ceilingHit = workspace:Raycast(targetPosition + Vector3.new(0, 1.5, 0), Vector3.new(0, 5.5, 0), params)
-    if ceilingHit then return false, "overhead clearance is blocked at the saved position" end
+    local ceilingHit = workspace:Raycast(targetPosition + Vector3.new(0, 1.4, 0), Vector3.new(0, 2.1, 0), params)
+    if ceilingHit then return false, "character-height clearance is blocked at the saved position" end
     return true, "ground and overhead clearance verified"
 end
 
-local function restorePreviousPosition(targetPosition)
-    local function finishReturn(message)
-        ReturnState.Restoring = false
-        if message then pushLog(message) end
-    end
-    if not targetPosition or not CONFIG.AUTO_RETURN_POSITION then
-        finishReturn()
-        return
-    end
-
-    -- Wait for the new server and a living character to finish loading.
-    local character, humanoid, root
-    local waitUntil = os.clock() + 30
-    repeat
-        if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
-            or not CONFIG.AUTO_RETURN_POSITION or not gui.Parent then
-            finishReturn("Previous-position return cancelled while waiting for the character.")
-            return
+-- A BT retreat point must be well outside every configured BT training-area centre,
+-- not merely outside the currently selected area (some BT locations are close together).
+LT.isOutsideAllBTAreas = function(position, clearance)
+    if typeof(position) ~= "Vector3" then return false end
+    -- Use horizontal distance because training zones sit at different Y elevations;
+    -- vertical separation alone must not make a point underneath a BT pool "safe".
+    local minimumDistance = math.max(150, tonumber(clearance) or 250)
+    for _, btArea in ipairs(TRAINING_AREAS) do
+        local horizontalDistance = typeof(btArea.Position) == "Vector3"
+            and Vector3.new(position.X - btArea.Position.X, 0, position.Z - btArea.Position.Z).Magnitude or 0
+        if btArea.Group == "BT" and typeof(btArea.Position) == "Vector3"
+            and horizontalDistance < minimumDistance then
+            return false
         end
-        character = player.Character
-        humanoid = character and character:FindFirstChildOfClass("Humanoid")
-        root = getRoot(character)
-        if humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") then break end
-        task.wait(0.5)
-    until os.clock() >= waitUntil
+    end
+    return true
+end
 
-    if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")) then
-        finishReturn("Return skipped: character did not finish loading.")
-        return
+-- BT Health Recovery: the wiki says BT areas can award BT at 1/20 of the requirement,
+-- while still damaging players until roughly 4x the requirement. This worker retreats,
+-- verifies that the chosen point is no longer draining HP, waits for actual full HP, then
+-- returns through the same Natural Flight controller. No undocumented heal remote is used.
+LT.findBTRetreatPosition = function(area, character, excludedCandidates)
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    local root = getRoot(character)
+    if not (humanoid and root and root:IsA("BasePart")) then return nil, "character is not ready" end
+
+    local bt = LT.btRecovery
+    if not bt.RetreatCandidateCache or os.clock() - (bt.RetreatCandidateCacheAt or 0) >= 15 then
+        local candidates, seen = {}, {}
+        local function addCandidate(instance, priority)
+            if not instance or not instance:IsDescendantOf(workspace) then return end
+            if not (instance:IsA("BasePart") or instance:IsA("Model")) then return end
+            if seen[instance] then return end
+            seen[instance] = true
+            candidates[#candidates + 1] = {Instance = instance, Priority = priority or 3}
+        end
+
+        -- One workspace scan builds the ordered candidate list: explicit Safe Zones,
+        -- respawn/SpawnLocations, then other clearly named spawn markers.
+        for _, instance in ipairs(workspace:GetDescendants()) do
+            if instance:IsA("BasePart") or instance:IsA("Model") then
+                local name = string.lower(string.gsub(instance.Name, "[%s_%-]", ""))
+                if string.find(name, "safezone", 1, true) then
+                    addCandidate(instance, 1)
+                elseif instance:IsA("SpawnLocation") then
+                    addCandidate(instance, 2)
+                elseif instance:IsA("BasePart") and string.find(name, "spawn", 1, true) then
+                    addCandidate(instance, 3)
+                end
+            end
+        end
+        local okRespawn, respawnLocation = pcall(function() return player.RespawnLocation end)
+        if okRespawn then addCandidate(respawnLocation, 2) end
+        table.sort(candidates, function(a, b) return a.Priority < b.Priority end)
+        bt.RetreatCandidateCache = candidates
+        bt.RetreatCandidateCacheAt = os.clock()
+    end
+    local candidates = bt.RetreatCandidateCache
+
+    local function makeStandingPosition(instance)
+        local center, size
+        if instance:IsA("BasePart") then
+            center, size = instance.Position, instance.Size
+        elseif instance:IsA("Model") then
+            local okBounds, boundsCFrame, boundsSize = pcall(function() return instance:GetBoundingBox() end)
+            if not okBounds then return nil end
+            center, size = boundsCFrame.Position, boundsSize
+        else
+            return nil
+        end
+        return center + Vector3.new(0, size.Y * 0.5 + humanoid.HipHeight + root.Size.Y * 0.5 + 0.75, 0)
+    end
+    for _, record in ipairs(candidates) do
+        local instance = record.Instance
+        if instance and instance.Parent and instance:IsDescendantOf(workspace)
+            and not (excludedCandidates and excludedCandidates[instance]) then
+            local position = makeStandingPosition(instance)
+            -- An explicitly named Safe Zone may be valid even when geometrically close
+            -- to a BT point; its live four-second HP probe still has to prove it safe.
+            local explicitlySafeZone = record.Priority == 1
+            if position and (explicitlySafeZone or LT.isOutsideAllBTAreas(position, 150)) then
+                local clear = isSavedGroundLocationClear(position)
+                if clear then return position, "Spawn/Safe Zone candidate: " .. instance:GetFullName(), instance end
+            end
+        end
     end
 
-    -- Allow other players and map geometry to replicate before checking the saved spot.
-    task.wait(5)
-    if not isCurrent() or ReturnState.Cancelled or ReturnState.CancelRequested
-        or not CONFIG.AUTO_RETURN_POSITION or player.Character ~= character then
-        finishReturn("Previous-position return cancelled before movement.")
-        return
+    local previousSafe = LT.btRecovery and LT.btRecovery.PreviousSafePosition
+    if not (excludedCandidates and excludedCandidates.__previousSafe)
+        and typeof(previousSafe) == "Vector3" and LT.isOutsideAllBTAreas(previousSafe, 150) then
+        local clear = isSavedGroundLocationClear(previousSafe)
+        if clear then return previousSafe, "last verified grounded position before entering any BT area", "__previousSafe" end
     end
 
-    local destinationClear, nearbyName = isReturnDestinationClear(targetPosition, 200)
-    if not destinationClear then
-        finishReturn("Return skipped: saved spot is occupied near " .. tostring(nearbyName) .. ".")
-        return
+    -- Last resort: search several nearby directions for real collidable ground well
+    -- outside every configured BT point. This is still a normal Natural Flight target;
+    -- it is accepted only after ground/ceiling checks and the live HP safety probe.
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = {character}
+    params.IgnoreWater = true
+    pcall(function() params.RespectCanCollide = true end)
+    local directions = {
+        Vector3.new(1, 0, 0), Vector3.new(-1, 0, 0), Vector3.new(0, 0, 1), Vector3.new(0, 0, -1),
+        Vector3.new(0.707, 0, 0.707), Vector3.new(0.707, 0, -0.707),
+        Vector3.new(-0.707, 0, 0.707), Vector3.new(-0.707, 0, -0.707),
+    }
+    for _, radius in ipairs({180, 260, 360, 500}) do
+        for directionIndex, direction in ipairs(directions) do
+            local probe = root.Position + direction * radius
+            local rayOrigin = Vector3.new(probe.X, math.max(root.Position.Y + 500, 1200), probe.Z)
+            local hit = workspace:Raycast(rayOrigin, Vector3.new(0, -2200, 0), params)
+            if hit and hit.Material ~= Enum.Material.Water and hit.Normal.Y >= 0.55
+                and (not hit.Instance:IsA("BasePart") or hit.Instance.CanCollide) then
+                local standing = hit.Position + Vector3.new(0, humanoid.HipHeight + root.Size.Y * 0.5 + 0.75, 0)
+                local candidateKey = string.format("ground:%d:%d:%d", math.floor(standing.X / 8), math.floor(standing.Y / 8), math.floor(standing.Z / 8))
+                if not (excludedCandidates and excludedCandidates[candidateKey])
+                    and LT.isOutsideAllBTAreas(standing, 150) then
+                    local clear = isSavedGroundLocationClear(standing)
+                    if clear then
+                        return standing, string.format("verified ground fallback • %d studs from area", math.floor((standing - root.Position).Magnitude)), candidateKey
+                    end
+                end
+            end
+        end
+    end
+    return nil, "no verifiable SpawnLocation, Safe Zone, previous safe point, or nearby grounded retreat point was found; waiting rather than guessing a destination"
+end
+
+LT.cancelBTRecovery = function(reason, stopMovement)
+    local bt = LT.btRecovery
+    if not bt then return false end
+    bt.CancelRequested = true
+    bt.WorkerSerial += 1
+    bt.Busy = false
+    bt.WorkerRunning = false
+    bt.Phase = "CANCELLED"
+    bt.Status = tostring(reason or "BT recovery cancelled")
+    bt.TargetArea = nil
+    bt.RetreatPosition = nil
+    bt.RetreatCandidate = nil
+    bt.RetreatCandidateCache = nil
+    if stopMovement and (ManualTweenState.TargetType == "BT_RETREAT" or ManualTweenState.TargetType == "BT_RESUME") then
+        stopSelectedAreaTween(tostring(reason or "BT recovery cancelled"), true)
+    end
+    if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+    if LT.refreshMinimizedStatus then LT.refreshMinimizedStatus() end
+    return true
+end
+
+LT.runBTRecovery = function(targetArea)
+    local bt = LT.btRecovery
+    if not bt or bt.WorkerRunning or bt.Busy or not CONFIG.BT_HEALTH_RECOVERY_ENABLED then return false end
+    if os.clock() < (bt.NextRetryAt or 0) then return false end
+    if not targetArea or targetArea.Group ~= "BT" or selectedTrainingArea ~= targetArea then return false end
+    bt.WorkerSerial += 1
+    local workerId = bt.WorkerSerial
+    bt.Busy = true
+    bt.WorkerRunning = true
+    bt.CancelRequested = false
+    bt.TargetArea = targetArea
+    bt.ExcludedRetreatCandidates = {}
+    bt.RetreatCandidate = nil
+    bt.Phase = "RETREATING"
+    bt.Status = "LOW HEALTH • retreating from " .. targetArea.Name
+    bt.LastError = nil
+    bt.LastCompletedAt = nil
+    bt.EquipmentWarning = nil
+    bt.EquipmentVerified = nil
+    LT.trainingAreaGuard.OutsideSince = nil
+    pushLog("BT survival triggered at " .. targetArea.Name .. ": health reached the retreat threshold. Leaving the damaging area before death.")
+
+    task.spawn(function()
+        local function current()
+            return isCurrent() and gui.Parent and bt.WorkerSerial == workerId
+                and bt.Busy and bt.WorkerRunning and not bt.CancelRequested
+                and CONFIG.BT_HEALTH_RECOVERY_ENABLED and selectedTrainingArea == targetArea
+        end
+        local function setStatus(phase, message)
+            local phaseChanged = bt.Phase ~= phase
+            local changed = phaseChanged or bt.Status ~= message
+            bt.Phase = phase
+            bt.Status = message
+            local now = os.clock()
+            if changed and (phaseChanged or now - (bt.LastUiRefreshAt or 0) >= 0.75) then
+                bt.LastUiRefreshAt = now
+                if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+                if LT.refreshMinimizedStatus then LT.refreshMinimizedStatus() end
+            end
+        end
+        local function waitForCharacter()
+            while current() do
+                if LT.safetyPaused then
+                    setStatus("PAUSED", "GLOBAL SAFETY PAUSE • BT recovery remains pending")
+                    task.wait(0.5)
+                else
+                    local character = player.Character
+                    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+                    local root = getRoot(character)
+                    if character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart") and root:IsDescendantOf(workspace) then
+                        return character, humanoid, root
+                    end
+                    setStatus("WAITING FOR RESPAWN", "WAITING • character must respawn before BT recovery can continue")
+                    task.wait(0.5)
+                end
+            end
+            return nil
+        end
+        local function flyTo(destination, name, targetType, group)
+            while current() do
+                if LT.safetyPaused then
+                    setStatus("PAUSED", "GLOBAL SAFETY PAUSE • BT recovery remains pending")
+                    task.wait(0.5)
+                else
+                    local character, humanoid, root = waitForCharacter()
+                    if not character then return false end
+                    if (root.Position - destination).Magnitude <= AREA_ARRIVAL_RADIUS and targetType ~= "BT_RESUME" then return true end
+                    local equipmentBusy = LT.isEquipmentBusy()
+                    if ManualTweenState.Active or ManualTweenState.Planning or ReturnState.WorkerRunning
+                        or ReturnState.Restoring or LT.isTransferBusy()
+                        or (equipmentBusy and targetType ~= "BT_RETREAT") then
+                        setStatus("WAITING", "WAITING • another movement, transfer, or equipment action is active")
+                        task.wait(0.5)
+                    else
+                        if equipmentBusy and targetType == "BT_RETREAT" then
+                            -- Emergency retreat takes priority over a pending equipment request.
+                            -- Invalidate its serial so the existing verifier exits at its next guard.
+                            equipmentApplySerial += 1
+                            pushLog("BT emergency retreat interrupted a pending equipment operation to prioritize health safety.")
+                        end
+                        local target = {Name = name, Position = destination, Group = group}
+                        setStatus(targetType == "BT_RETREAT" and "RETREATING" or "RETURNING", name .. " • Natural Flight")
+                        local started = startSelectedAreaTween(target, tweenStatusLabel, false, targetType)
+                        if started then
+                            local movementSerial = ManualTweenState.Serial
+                            while current() and not LT.safetyPaused
+                                and ManualTweenState.Serial == movementSerial
+                                and (ManualTweenState.Active or ManualTweenState.Planning) do
+                                task.wait(0.2)
+                            end
+                            if not current() then return false end
+                            local latestRoot = getRoot(player.Character)
+                            local remaining = latestRoot and (latestRoot.Position - destination).Magnitude or math.huge
+                            if remaining <= AREA_ARRIVAL_RADIUS then
+                                -- The movement controller marks the flight inactive just before
+                                -- its arrival equipment verifier completes. Do not release the
+                                -- BT recovery worker until that verifier/weight transaction ends.
+                                if targetType == "BT_RESUME" then
+                                    setStatus("VERIFYING EQUIPMENT", "RETURNED TO BT AREA • verifying training tool and configured weight")
+                                    local equipOk, equipMessage = false, "Equipment verification did not start."
+                                    local equipDeadline = os.clock() + 30
+                                    while current() and os.clock() < equipDeadline do
+                                        if LT.isEquipmentBusy() then
+                                            task.wait(0.2)
+                                        else
+                                            equipOk, equipMessage = equipTrainingToolsAfterArrival(target, player.Character, nil)
+                                            if equipOk then break end
+                                            if string.find(tostring(equipMessage), "Equipment is busy", 1, true) then
+                                                task.wait(0.2)
+                                            else
+                                                break
+                                            end
+                                        end
+                                    end
+                                    if not current() then return false end
+                                    bt.EquipmentVerified = equipOk == true
+                                    if equipOk then
+                                        bt.EquipmentWarning = nil
+                                    else
+                                        bt.EquipmentWarning = tostring(equipMessage)
+                                    end
+                                    if not equipOk then
+                                        pushLog("BT recovery returned to " .. name .. " but equipment verification needs attention: " .. tostring(equipMessage))
+                                    end
+                                end
+                                return true
+                            end
+                            bt.LastError = string.format("Natural Flight ended %.1f studs from %s; retrying safely.", remaining, name)
+                            setStatus("RETRY WAIT", bt.LastError)
+                            -- Avoid hot-looping a failed route planner or hammering the input backend.
+                            local retryUntil = os.clock() + 2.5
+                            while current() and os.clock() < retryUntil do task.wait(0.25) end
+                        else
+                            bt.LastError = tweenStatusLabel and tweenStatusLabel.Text or "Natural Flight could not start"
+                            setStatus("RETRY WAIT", tostring(bt.LastError))
+                            local retryUntil = os.clock() + 2.5
+                            while current() and os.clock() < retryUntil do task.wait(0.25) end
+                        end
+                    end
+                end
+            end
+            return false
+        end
+
+        local okWorker, workerError = xpcall(function()
+            while current() and LT.safetyPaused do
+                setStatus("PAUSED", "GLOBAL SAFETY PAUSE • BT recovery remains pending")
+                task.wait(0.5)
+            end
+            if not current() then return end
+
+            -- Find a grounded point outside every configured BT area, then verify it is
+            -- genuinely non-damaging. A named spawn is only a candidate, never assumed safe.
+            local function reachVerifiedRetreat()
+                local excludedStartedAt = os.clock()
+                while current() do
+                    if LT.safetyPaused then
+                        setStatus("PAUSED", "GLOBAL SAFETY PAUSE • BT retreat remains pending")
+                        task.wait(0.5)
+                    else
+                        local _, _, root = waitForCharacter()
+                        if not root then return false end
+                        local position, source, candidateKey = LT.findBTRetreatPosition(
+                            targetArea, player.Character, bt.ExcludedRetreatCandidates
+                        )
+                        if not position then
+                            if os.clock() - excludedStartedAt >= 20 then
+                                table.clear(bt.ExcludedRetreatCandidates)
+                                excludedStartedAt = os.clock()
+                            end
+                            bt.LastError = source
+                            setStatus("WAITING FOR SAFE ZONE", "WAITING • " .. tostring(source))
+                            task.wait(3)
+                        else
+                            bt.RetreatPosition = position
+                            bt.RetreatCandidate = candidateKey
+                            bt.RetreatSource = source
+                            setStatus("RETREATING", "LOW HEALTH • flying away from " .. targetArea.Name .. " to " .. tostring(source))
+                            if not flyTo(position, "BT Safe Retreat", "BT_RETREAT", nil) then return false end
+                            local retreatCharacter, retreatHumanoid, retreatRoot = waitForCharacter()
+                            if not retreatRoot then return false end
+                            if (retreatRoot.Position - position).Magnitude > AREA_ARRIVAL_RADIUS then
+                                bt.LastError = "Retreat destination arrival was not verified; retrying."
+                                setStatus("RETRYING RETREAT", bt.LastError)
+                                task.wait(1.5)
+                            else
+                                local startHealth = retreatHumanoid.Health
+                                local probeLastHealth = startHealth
+                                -- Four seconds spans multiple BT-area damage intervals, so a
+                                -- delayed damage tick cannot make an unsafe point look safe.
+                                local probeDeadline = os.clock() + 4.0
+                                local pointSafe = true
+                                local pointDamaging = false
+                                while current() and os.clock() < probeDeadline and not LT.safetyPaused do
+                                    local liveCharacter = player.Character
+                                    local liveHumanoid = liveCharacter and liveCharacter:FindFirstChildOfClass("Humanoid")
+                                    local liveRoot = getRoot(liveCharacter)
+                                    if liveCharacter ~= retreatCharacter or not liveHumanoid
+                                        or liveHumanoid.Health <= 0 or not liveRoot then
+                                        pointSafe = false
+                                        break
+                                    end
+                                    if liveHumanoid.Health < probeLastHealth - 0.1 then
+                                        pointSafe = false
+                                        pointDamaging = true
+                                        break
+                                    elseif liveHumanoid.Health > probeLastHealth + 0.1 then
+                                        probeLastHealth = liveHumanoid.Health
+                                    end
+                                    if (liveRoot.Position - position).Magnitude > 12 then
+                                        pointSafe = false
+                                        break
+                                    end
+                                    task.wait(0.2)
+                                end
+                                if not current() then return false end
+                                if LT.safetyPaused then
+                                    setStatus("PAUSED", "GLOBAL SAFETY PAUSE • retreat point verification will resume")
+                                elseif pointSafe then
+                                    return true
+                                else
+                                    if pointDamaging then
+                                        bt.ExcludedRetreatCandidates[candidateKey] = true
+                                        bt.RetreatPosition = nil
+                                        bt.RetreatCandidate = nil
+                                        bt.LastError = "Health continued falling at the last retreat point; trying a different verified-ground location."
+                                        pushLog(bt.LastError)
+                                        setStatus("RESELECTING SAFE ZONE", bt.LastError)
+                                    else
+                                        bt.LastError = "Character was displaced from the retreat point; returning to the same candidate."
+                                        setStatus("RETURNING TO RETREAT", bt.LastError)
+                                    end
+                                    task.wait(1.0)
+                                end
+                            end
+                        end
+                    end
+                end
+                return false
+            end
+
+            if not reachVerifiedRetreat() then return end
+            if not current() then return end
+            local retreatPosition = bt.RetreatPosition
+
+            setStatus("HEALING", "AT VERIFIED RETREAT • waiting for actual health recovery to full")
+            local fullSince = nil
+            local lastHealth = nil
+            local lastHealthCharacter = nil
+            local lastHealthIncreaseAt = os.clock()
+            local lastNoticeAt = 0
+            while current() do
+                if LT.safetyPaused then
+                    setStatus("PAUSED", "GLOBAL SAFETY PAUSE • healing wait retained")
+                    task.wait(0.5)
+                else
+                    local character, humanoid, root = waitForCharacter()
+                    if not character then return end
+                    local maxHealth = math.max(1, humanoid.MaxHealth)
+                    local health = math.clamp(humanoid.Health, 0, maxHealth)
+                    local damageTolerance = 0.1
+
+                    -- A respawn changes the Humanoid and invalidates the prior HP sample.
+                    -- Re-verify the retreat point before trusting it after a respawn.
+                    if lastHealthCharacter ~= nil and lastHealthCharacter ~= character then
+                        lastHealthCharacter = character
+                        lastHealth = nil
+                        fullSince = nil
+                        setStatus("REVALIDATING RETREAT", "CHARACTER RESPAWNED • checking retreat point again")
+                        if not reachVerifiedRetreat() then return end
+                        retreatPosition = bt.RetreatPosition
+                        lastHealthIncreaseAt = os.clock()
+                    elseif lastHealthCharacter == nil then
+                        lastHealthCharacter = character
+                    end
+
+                    -- Stay at the verified retreat point throughout the heal wait. If HP
+                    -- starts falling, blacklist this point and prove another one instead.
+                    if lastHealth ~= nil and health < lastHealth - damageTolerance then
+                        if bt.RetreatCandidate ~= nil then
+                            bt.ExcludedRetreatCandidates[bt.RetreatCandidate] = true
+                        end
+                        bt.RetreatPosition = nil
+                        bt.RetreatCandidate = nil
+                        fullSince = nil
+                        lastHealth = nil
+                        lastHealthIncreaseAt = os.clock()
+                        setStatus("RESELECTING SAFE ZONE", "HEALTH DROPPED AT RETREAT • finding another non-damaging location")
+                        if not reachVerifiedRetreat() then return end
+                        retreatPosition = bt.RetreatPosition
+                    elseif retreatPosition and (root.Position - retreatPosition).Magnitude > 12 then
+                        setStatus("RETURNING TO RETREAT", "DISPLACED FROM SAFE POINT • returning before healing continues")
+                        if not flyTo(retreatPosition, "BT Safe Retreat", "BT_RETREAT", nil) then return end
+                        local _, _, verifiedRoot = waitForCharacter()
+                        if not verifiedRoot or (verifiedRoot.Position - retreatPosition).Magnitude > AREA_ARRIVAL_RADIUS then
+                            setStatus("RETRYING RETREAT", "RETREAT ARRIVAL NOT VERIFIED • retrying")
+                            task.wait(1.0)
+                        end
+                        lastHealth = nil
+                        fullSince = nil
+                    else
+                        if lastHealth == nil or health > lastHealth + 0.25 then lastHealthIncreaseAt = os.clock() end
+                        lastHealth = health
+                        lastHealthCharacter = character
+                        if health >= maxHealth - 0.5 then
+                            fullSince = fullSince or os.clock()
+                            if os.clock() - fullSince >= 2.5 then break end
+                            setStatus("HEALING", string.format("HEALTH FULL • confirming stability %.1f / %.1f", health, maxHealth))
+                        else
+                            fullSince = nil
+                            setStatus("HEALING", string.format("WAITING FOR HEALTH RECOVERY • %.0f%% HP", health / maxHealth * 100))
+                            if os.clock() - lastHealthIncreaseAt >= 60 and os.clock() - lastNoticeAt >= 30 then
+                                lastNoticeAt = os.clock()
+                                pushLog("BT recovery is waiting at a verified retreat point, but no health increase has been observed for 60 seconds. The wiki does not document a guaranteed passive heal, so no unverified heal remote will be sent.")
+                            end
+                        end
+                    end
+                    task.wait(0.35)
+                end
+            end
+
+            if not current() then return end
+            setStatus("RETURNING", "HEALTH FULL • returning to " .. targetArea.Name)
+            if not flyTo(targetArea.Position, targetArea.Name, "BT_RESUME", "BT") then return end
+            local character, humanoid, root = waitForCharacter()
+            if not root or (root.Position - targetArea.Position).Magnitude > AREA_ARRIVAL_RADIUS then
+                error("BT return flight ended before the original training-area position was verified.")
+            end
+            bt.LastHealth = humanoid.Health
+            bt.LastHealthCharacter = character
+            bt.DamageWindow = 0
+            bt.LastDamageAt = 0
+            bt.RetreatPosition = nil
+            bt.RetreatCandidate = nil
+            bt.ExcludedRetreatCandidates = {}
+            bt.RetreatCandidateCache = nil
+            bt.LastCompletedAt = os.clock()
+            if bt.EquipmentWarning then
+                setStatus("TRAINING • CHECK EQUIPMENT", "RETURNED • full health at " .. targetArea.Name .. "; equipment needs attention")
+                pushLog("BT Health Recovery returned to " .. targetArea.Name .. ". Equipment check: " .. tostring(bt.EquipmentWarning))
+            else
+                setStatus("TRAINING", "RETURNED • full health verified at " .. targetArea.Name .. "; BT monitoring resumed")
+                pushLog("BT Health Recovery completed: healed to full and returned to " .. targetArea.Name .. ".")
+            end
+        end, debug.traceback)
+
+        if bt.WorkerSerial == workerId then
+            if not okWorker then bt.LastError = tostring(workerError) end
+            bt.WorkerRunning = false
+            bt.Busy = false
+            if bt.CancelRequested then
+                bt.Phase = "CANCELLED"
+                bt.Status = "STOPPED • BT recovery cancelled"
+            elseif not okWorker then
+                bt.NextRetryAt = os.clock() + 4
+                bt.Phase = "ERROR"
+                bt.Status = "RECOVERY ERROR • " .. tostring(workerError):gsub("\n.*", "")
+                pushLog("BT Health Recovery encountered an error: " .. tostring(workerError):gsub("\n.*", ""))
+            elseif bt.LastCompletedAt then
+                bt.NextRetryAt = 0
+                if bt.EquipmentWarning then
+                    bt.Phase = "TRAINING_WARNING"
+                    bt.Status = "TRAINING • EQUIPMENT CHECK NEEDED"
+                else
+                    bt.Phase = "TRAINING"
+                    bt.Status = "TRAINING • " .. tostring(targetArea.Name)
+                end
+            else
+                bt.Phase = "PENDING"
+                bt.Status = bt.LastError and ("PENDING • " .. tostring(bt.LastError)) or "PENDING • recovery paused or interrupted"
+            end
+            bt.TargetArea = nil
+            if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+            if LT.refreshMinimizedStatus then LT.refreshMinimizedStatus() end
+        end
+    end)
+    return true
+end
+
+-- Monitor the selected BT region. The early 80% HP threshold plus a short rolling damage
+-- window catches both gradual hazard loss and sharp damage spikes before the player is critical.
+task.spawn(function()
+    local bt = LT.btRecovery
+    local areaRadius = 120
+    local damageWindowSeconds = 3.0
+    local function setMonitorStatus(phase, message)
+        local phaseChanged = bt.Phase ~= phase
+        local changed = phaseChanged or bt.Status ~= message
+        bt.Phase = phase
+        bt.Status = message
+        local now = os.clock()
+        if changed and (phaseChanged or now - (bt.LastUiRefreshAt or 0) >= 1.0) then
+            bt.LastUiRefreshAt = now
+            if LT.refreshDiagnostics then LT.refreshDiagnostics() end
+            if LT.refreshMinimizedStatus then LT.refreshMinimizedStatus() end
+        end
+    end
+    while isCurrent() and gui.Parent do
+        local area = selectedTrainingArea
+        local character = player.Character
+        local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+        local root = getRoot(character)
+        local eligible = CONFIG.BT_HEALTH_RECOVERY_ENABLED and bt.Enabled and not bt.Busy
+            and not LT.safetyPaused and area and area.Group == "BT"
+            and character and humanoid and humanoid.Health > 0
+            and root and root:IsA("BasePart") and root:IsDescendantOf(workspace)
+            and not ManualTweenState.Active and not ManualTweenState.Planning
+            and not ReturnState.WorkerRunning and not ReturnState.Restoring
+            and not LT.isTransferBusy()
+            and (root.Position - area.Position).Magnitude <= areaRadius
+        if eligible then
+            local now = os.clock()
+            local maxHealth = math.max(1, humanoid.MaxHealth)
+            local health = math.clamp(humanoid.Health, 0, maxHealth)
+            if bt.LastHealthCharacter ~= character then
+                bt.LastHealthCharacter = character
+                bt.LastHealth = health
+                bt.DamageWindow = 0
+                bt.LastDamageAt = 0
+            elseif type(bt.LastHealth) == "number" and health < bt.LastHealth then
+                bt.DamageWindow = (bt.DamageWindow or 0) + (bt.LastHealth - health)
+                bt.LastDamageAt = now
+            end
+            if now - (bt.LastDamageAt or 0) > damageWindowSeconds then bt.DamageWindow = 0 end
+            local hpPercent = health / maxHealth * 100
+            local damageSpike = (bt.DamageWindow or 0) >= maxHealth * 0.20
+            local lowHealth = hpPercent <= (tonumber(CONFIG.BT_RETREAT_HEALTH_PERCENT) or 80)
+            bt.LastHealth = health
+            if lowHealth or damageSpike then
+                LT.runBTRecovery(area)
+            elseif not bt.Busy then
+                if bt.EquipmentWarning then
+                    setMonitorStatus("TRAINING_WARNING", "MONITORING • EQUIPMENT CHECK NEEDED • " .. area.Name)
+                else
+                    setMonitorStatus("ARMED", string.format("MONITORING • %s • %.0f%% HP", area.Name, hpPercent))
+                end
+            end
+        else
+            bt.LastHealth = nil
+            bt.LastHealthCharacter = character
+            bt.DamageWindow = 0
+            bt.LastDamageAt = 0
+            if not bt.Busy and bt.Enabled and CONFIG.BT_HEALTH_RECOVERY_ENABLED and not LT.safetyPaused then
+                if not area or area.Group ~= "BT" then
+                    setMonitorStatus("IDLE", "ARMED • select a BT training area")
+                elseif ManualTweenState.Active or ManualTweenState.Planning then
+                    setMonitorStatus("TRAVEL", "ARMED • monitoring begins after BT arrival")
+                elseif ReturnState.WorkerRunning or LT.isTransferBusy() then
+                    setMonitorStatus("WAITING", "WAITING • transfer or saved-position return active")
+                end
+            elseif not bt.Enabled or not CONFIG.BT_HEALTH_RECOVERY_ENABLED then
+                setMonitorStatus("DISABLED", "OFF • BT health recovery disabled")
+            elseif LT.safetyPaused and not bt.Busy then
+                setMonitorStatus("PAUSED", "GLOBAL SAFETY PAUSE")
+            end
+        end
+        task.wait(0.12)
+    end
+end)
+
+local function restorePreviousPosition(targetPosition)
+    if typeof(targetPosition) ~= "Vector3" or not CONFIG.AUTO_RETURN_POSITION then
+        ReturnState.Status = "No valid saved return position"
+        ReturnState.Restoring = false
+        return false
     end
 
-    local distance = (targetPosition - root.Position).Magnitude
-    if distance <= 12 then
-        finishReturn("Already near your previous position.")
-        return
+    ReturnState.PendingPosition = targetPosition
+    ReturnState.Cancelled = false
+    if ReturnState.CancelRequested then
+        ReturnState.Status = "Return cancelled by user"
+        return false
     end
-    if distance > 3500 then
-        finishReturn("Return skipped: saved spot is too far from this spawn (" .. math.floor(distance) .. " studs).")
-        return
-    end
-    local groundClear, groundReason = isSavedGroundLocationClear(targetPosition)
-    if not groundClear then
-        finishReturn("Return skipped: " .. tostring(groundReason) .. ".")
-        return
-    end
-    if humanoid.Health <= 0 or player.Character ~= character then
-        finishReturn("Return cancelled: character changed or died.")
-        return
-    end
+    if ReturnState.WorkerRunning then return true end
 
-    -- Natural Flight performs full 3D obstruction checks and attempts clear detours.
-    -- Strict Safe Flight (default ON) stops if no collision-clear route is found.
-    ReturnState.Restoring = false -- startSelectedAreaTween owns the movement state from here
-    local returnTarget = {Name = "Previous Position", Position = targetPosition}
-    local started = startSelectedAreaTween(returnTarget, tweenStatusLabel, false, "RETURN")
-    if started then
-        pushLog("Returning to previous position with Natural Flight (" .. math.floor(distance) .. " studs).")
-    else
-        finishReturn("Previous-position return could not start; check movement/transfer status.")
-    end
+    ReturnState.WorkerSerial += 1
+    local workerId = ReturnState.WorkerSerial
+    ReturnState.WorkerRunning = true
+    ReturnState.Completed = false
+    ReturnState.Attempts = 0
+    ReturnState.Status = LT.safetyPaused and "Paused • waiting for Global Safety Pause" or "Waiting to return"
+
+    task.spawn(function()
+        local function workerIsCurrent()
+            return isCurrent() and gui.Parent and ReturnState.WorkerSerial == workerId
+                and ReturnState.WorkerRunning
+        end
+        local function finish(message, success, cancelled)
+            if ReturnState.WorkerSerial ~= workerId then return end
+            ReturnState.Restoring = false
+            ReturnState.WorkerRunning = false
+            ReturnState.LastMessage = message
+            if success then
+                ReturnState.PendingPosition = nil
+                ReturnState.Completed = true
+                -- When both options are enabled, the saved-position request takes
+                -- priority for this join. Do not let the stay-at-training-area guard
+                -- immediately pull the character away from the just-restored position.
+                ReturnState.SuppressTrainingGuard = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN == true
+                ReturnState.Status = "RETURNED • saved position reached"
+                ReturnState.RestartAfterPause = false
+                if ReturnState.SuppressTrainingGuard and LT.trainingAreaGuard then
+                    LT.trainingAreaGuard.OutsideSince = nil
+                    LT.trainingAreaGuard.LastTargetName = selectedTrainingArea and selectedTrainingArea.Name or nil
+                    LT.trainingAreaGuard.ManualPauseReason = "Saved-position return completed; press TWEEN or select an area to resume."
+                end
+            elseif cancelled then
+                ReturnState.PendingPosition = nil
+                ReturnState.Status = "Cancelled by user"
+                ReturnState.RestartAfterPause = false
+            else
+                ReturnState.Status = message or "Return pending"
+            end
+            if message then pushLog(message) end
+        end
+
+        while workerIsCurrent() do
+            repeat
+            if not CONFIG.AUTO_RETURN_POSITION or ReturnState.Cancelled or ReturnState.CancelRequested then
+                finish("Previous-position return cancelled by user or disabled.", false, true)
+                return
+            end
+
+            if LT.safetyPaused then
+                ReturnState.Restoring = false
+                ReturnState.Status = "PAUSED • saved return retained; waiting for resume"
+                task.wait(0.5)
+                break
+            end
+
+            -- Preserve the existing join priority: first let the saved Auto TWEEN
+            -- destination make its initial trip, then return to the saved last position.
+            if autoTweenJoinPending or ManualTweenState.Active or ManualTweenState.Planning
+                or NaturalFlightState.Active or LT.isTransferBusy()
+                or (Hop and Hop.Busy) or (Rejoin and (Rejoin.Running or Rejoin.Requested)) then
+                ReturnState.Restoring = false
+                ReturnState.Status = autoTweenJoinPending and "WAITING • saved Auto TWEEN first"
+                    or (LT.isTransferBusy() and "WAITING • server transfer" or "WAITING • another movement")
+                task.wait(0.5)
+                break
+            end
+
+            local character = player.Character
+            local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+            local root = getRoot(character)
+            if not (character and humanoid and humanoid.Health > 0 and root and root:IsA("BasePart")
+                and root:IsDescendantOf(workspace)) then
+                ReturnState.Restoring = false
+                ReturnState.Status = "WAITING • character loading or respawning"
+                task.wait(0.5)
+                break
+            end
+
+            local distance = (targetPosition - root.Position).Magnitude
+            if distance <= AREA_ARRIVAL_RADIUS then
+                finish(string.format("Returned to saved previous position (%.1f studs from snapshot).", distance), true, false)
+                return
+            end
+
+            local groundClear, groundReason = isSavedGroundLocationClear(targetPosition)
+            if not groundClear then
+                ReturnState.Restoring = false
+                ReturnState.Status = "WAITING • saved destination check: " .. tostring(groundReason)
+                task.wait(3)
+                break
+            end
+
+            -- Only wait when another avatar is actually occupying the saved landing
+            -- point. A player anywhere within 200 studs no longer blocks the return.
+            local occupied, nearbyName = isReturnDestinationClear(targetPosition, 8)
+            if occupied then
+                ReturnState.Restoring = false
+                ReturnState.Status = "WAITING • " .. tostring(nearbyName or "player") .. " is occupying the return corridor"
+                task.wait(1)
+                break
+            end
+
+            ReturnState.Restoring = false
+            ReturnState.Status = string.format("RETURNING • %.0f studs away", distance)
+            local returnTarget = {Name = "Previous Position", Position = targetPosition}
+            local started = startSelectedAreaTween(returnTarget, tweenStatusLabel, false, "RETURN")
+            if started then
+                local movementSerial = ManualTweenState.Serial
+                while workerIsCurrent() and not LT.safetyPaused
+                    and ManualTweenState.Serial == movementSerial
+                    and ManualTweenState.Active and ManualTweenState.TargetType == "RETURN" do
+                    local liveRoot = getRoot(player.Character)
+                    local liveDistance = liveRoot and (targetPosition - liveRoot.Position).Magnitude or math.huge
+                    ReturnState.Status = string.format("RETURNING • %.0f studs away", liveDistance)
+                    task.wait(0.25)
+                end
+            end
+
+            if not workerIsCurrent() then return end
+            if not CONFIG.AUTO_RETURN_POSITION or ReturnState.CancelRequested or ReturnState.Cancelled then
+                finish("Previous-position return cancelled by user or disabled.", false, true)
+                return
+            end
+            if LT.safetyPaused then
+                ReturnState.Status = "PAUSED • saved return retained; waiting for resume"
+                task.wait(0.5)
+                break
+            end
+
+            local finalRoot = getRoot(player.Character)
+            local finalDistance = finalRoot and (targetPosition - finalRoot.Position).Magnitude or math.huge
+            if finalDistance <= AREA_ARRIVAL_RADIUS then
+                finish(string.format("Returned to saved previous position (%.1f studs from snapshot).", finalDistance), true, false)
+                return
+            end
+
+            ReturnState.Attempts += 1
+            ReturnState.Status = string.format("RETRYING • attempt %d • %.0f studs away", ReturnState.Attempts, finalDistance)
+            ReturnState.LastMessage = started and "Natural Flight ended before verified arrival" or "Natural Flight could not start; waiting to retry"
+            pushLog("Saved-position return is still pending: " .. ReturnState.LastMessage .. ". The saved destination has been retained.")
+            local retryDelay = math.min(5 + ReturnState.Attempts * 2, 20)
+            local retryUntil = os.clock() + retryDelay
+            while workerIsCurrent() and os.clock() < retryUntil do
+                if LT.safetyPaused or ReturnState.CancelRequested or not CONFIG.AUTO_RETURN_POSITION then break end
+                task.wait(0.25)
+            end
+            until true
+        end
+    end)
+    return true
 end
 
 local hasSavedAutoTweenTarget = CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN or CONFIG.AUTO_TWEEN_NPC_ON_JOIN
 autoTweenJoinPending = hasSavedAutoTweenTarget == true
-if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION and not hasSavedAutoTweenTarget then
+if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION then
+    if hasSavedAutoTweenTarget then
+        pushLog("Saved position queued; the saved Auto TWEEN will make its initial trip first, then Return Position will run.")
+    end
     task.spawn(function()
         restorePreviousPosition(pendingReturnPosition)
     end)
-else
-    ReturnState.Restoring = false
-    if pendingReturnPosition and CONFIG.AUTO_RETURN_POSITION and hasSavedAutoTweenTarget then
-        pushLog("Saved Auto Tween target takes priority over previous-position return on this join.")
+end
+LT.resumePendingPreviousReturn = function()
+    if not CONFIG.AUTO_RETURN_POSITION or ReturnState.CancelRequested or ReturnState.Cancelled then return false end
+    if ReturnState.PendingPosition then
+        return restorePreviousPosition(ReturnState.PendingPosition)
     end
+    return false
 end
 
 local function startSavedAutoTweenOnJoin()
@@ -4347,7 +5703,8 @@ local userMovementKeys = {
 }
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if not isCurrent() or LT.safetyPaused or not CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then return end
-    if ManualTweenState.Active or ManualTweenState.Planning or NaturalFlightState.Active then return end
+    if ManualTweenState.Active or ManualTweenState.Planning or NaturalFlightState.Active
+        or (CONFIG.AUTO_RETURN_POSITION and (ReturnState.WorkerRunning or ReturnState.PendingPosition)) then return end
     if UserInputService:GetFocusedTextBox() then return end
     -- Keyboard movement is caught immediately. Touch/gamepad direction is detected
     -- from Humanoid.MoveDirection by the guard below, avoiding false pauses from UI taps.
@@ -4373,7 +5730,7 @@ if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
         while isCurrent() and gui.Parent do
             local target = selectedTrainingArea
             if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and not LT.safetyPaused and not guard.Paused and not guard.ManualPaused and not autoTweenJoinPending
-                and target and typeof(target.Position) == "Vector3" then
+                and not (LT.btRecovery and LT.btRecovery.Busy) and target and typeof(target.Position) == "Vector3" then
                 local character = player.Character
                 local humanoid = character and character:FindFirstChildOfClass("Humanoid")
                 local root = getRoot(character)
@@ -4383,6 +5740,8 @@ if LT.trainingAreaGuard and not LT.trainingAreaGuard.Running then
                 local equipmentBusy = (guard.EquipmentBusyUntil ~= nil and os.clock() < guard.EquipmentBusyUntil)
                     or LT.isEquipmentBusy()
                 local transferBusy = guard.TransferPending or ReturnState.Restoring or ReturnState.Tween ~= nil
+                    or ReturnState.SuppressTrainingGuard
+                    or (CONFIG.AUTO_RETURN_POSITION and (ReturnState.WorkerRunning or ReturnState.PendingPosition))
                     or LT.isTransferBusy() or (Hop and Hop.Busy) or (Rejoin and (Rejoin.Running or Rejoin.Requested))
 
                 if not characterReady or movementBusy or equipmentBusy or transferBusy then
@@ -4590,12 +5949,25 @@ LT.updateSystemHealth = function(force)
     local equipmentAge = LT.EquipmentLock.StartedAt and (now - LT.EquipmentLock.StartedAt) or 0
     set("Equipment", equipmentOwner and (tostring(equipmentOwner) .. string.format(" • %.1fs", equipmentAge)) or "Idle", equipmentOwner and (equipmentAge > 20 and "warn" or "ok") or "ok")
 
+    local bt = LT.btRecovery
+    local btValue = "OFF"
+    local btLevel = "ok"
+    if CONFIG.BT_HEALTH_RECOVERY_ENABLED then
+        btValue = bt and (bt.Status or bt.Phase or "ARMED") or "Initializing"
+        if bt and bt.Busy then btLevel = "warn" end
+    end
+    set("BT Survival", btValue, btLevel)
+
     local safe = LT.lastSafePosition
     local safeAge = safe and safe.CapturedAt and (os.time() - safe.CapturedAt) or nil
     if not CONFIG.AUTO_RETURN_POSITION then
         set("Return Position", "OFF • no transfer snapshot required", "ok")
+    elseif ManualTweenState.TargetType == "RETURN" or ReturnState.WorkerRunning then
+        set("Return Position", tostring(ReturnState.Status or "Return pending"), "warn")
     elseif safeAge and safeAge >= 0 and safeAge <= 180 then
         set("Return Position", "Safe ground saved • " .. tostring(safeAge) .. "s old", "ok")
+    elseif ReturnState.PendingPosition then
+        set("Return Position", tostring(ReturnState.Status or "Saved position pending"), "warn")
     else
         set("Return Position", "No recent verified grounded position", "warn")
     end
@@ -4726,6 +6098,140 @@ local bubbleCaption = make("TextLabel", {
     ZIndex = 101,
 }, bubble)
 
+-- Compact live status card remains visible when the full hub window is hidden.
+LT.minimizedStatusHud = make("Frame", {
+    Name = "LucifersThrallMinimizedStatus",
+    AnchorPoint = Vector2.new(1, 1),
+    Position = UDim2.new(1, -22, 1, -98),
+    Size = UDim2.fromOffset(268, 265),
+    BackgroundColor3 = C.bg,
+    BackgroundTransparency = 0.06,
+    BorderSizePixel = 0,
+    Visible = false,
+    ZIndex = 90,
+}, reopenGui)
+round(LT.minimizedStatusHud, 12)
+border(LT.minimizedStatusHud, C.accent, 1.4, 0.15)
+LT.minimizedStatusTitle = make("TextLabel", {
+    Position = UDim2.fromOffset(11, 7), Size = UDim2.new(1, -22, 0, 16),
+    BackgroundTransparency = 1, Text = "LUCIFER'S THRALL  •  LIVE STATUS",
+    TextColor3 = C.accent, TextSize = 8, Font = Enum.Font.GothamBlack,
+    TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 91,
+}, LT.minimizedStatusHud)
+LT.minimizedStatusLines = {}
+for index = 1, 12 do
+    LT.minimizedStatusLines[index] = make("TextLabel", {
+        Position = UDim2.fromOffset(11, 27 + (index - 1) * 19),
+        Size = UDim2.new(1, -22, 0, 17), BackgroundTransparency = 1,
+        Text = "Checking system...", TextColor3 = C.sub, TextSize = 8,
+        Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 91,
+    }, LT.minimizedStatusHud)
+end
+LT.refreshMinimizedStatus = function()
+    if not LT.minimizedStatusLines then return end
+    local function line(index, value, color)
+        local label = LT.minimizedStatusLines[index]
+        if label and label.Parent then
+            label.Text = tostring(value)
+            label.TextColor3 = color or C.sub
+        end
+    end
+
+    line(1, "GLOBAL SAFETY  •  " .. (LT.safetyPaused and "PAUSED" or "RELEASED"),
+        LT.safetyPaused and Color3.fromRGB(255, 170, 90) or Color3.fromRGB(120, 220, 155))
+
+    local hopText = CONFIG.AUTO_HOP_ENABLED and (Hop and Hop.Busy and "ON • TRANSFERRING" or "ON • SCANNING") or "OFF"
+    if LT.safetyPaused and CONFIG.AUTO_HOP_ENABLED then hopText = "ON • PAUSED" end
+    if CONFIG.AUTO_HOP_ENABLED and not LT.safetyPaused then
+        hopText = hopText .. " • " .. tostring(CONFIG.AUTO_HOP_RADIUS) .. " STUDS"
+        if CONFIG.AUTO_HOP_IGNORE_FRIENDS then hopText = hopText .. " • IGNORE FRIENDS" end
+    end
+    line(2, "AUTO HOP  •  " .. hopText, CONFIG.AUTO_HOP_ENABLED and C.accent or C.sub)
+
+    local rejoinText = CONFIG.AUTO_REJOIN and (Rejoin and Rejoin.Running and "ON • RETRYING" or "ON • ARMED") or "OFF"
+    if LT.safetyPaused and CONFIG.AUTO_REJOIN then rejoinText = "ON • PAUSED" end
+    if Rejoin and Rejoin.RetryExhausted then rejoinText = "ON • RETRIES EXHAUSTED" end
+    line(3, "AUTO REJOIN  •  " .. rejoinText, CONFIG.AUTO_REJOIN and C.accent or C.sub)
+
+    local returnText = "OFF"
+    if CONFIG.AUTO_RETURN_POSITION then
+        if ManualTweenState.TargetType == "RETURN" then
+            if LT.dashboardState.Movement == "Paused: player near route" then
+                returnText = "WAITING • PLAYER NEAR ROUTE"
+            else
+                returnText = NaturalFlightState.PressedKeys.Control and "SLOW APPROACH • CONTROL" or "RETURNING • NATURAL FLIGHT"
+            end
+        elseif ReturnState.WorkerRunning or ReturnState.PendingPosition then
+            returnText = ReturnState.Status or "PENDING"
+        elseif ReturnState.Completed then
+            returnText = "ON • LAST RETURN VERIFIED"
+        elseif ReturnState.Cancelled or ReturnState.CancelRequested then
+            returnText = "ON • CURRENT RETURN CANCELLED"
+        else
+            returnText = "ON • READY FOR NEXT TRANSFER"
+        end
+    end
+    line(4, "RETURN POSITION  •  " .. returnText, CONFIG.AUTO_RETURN_POSITION and C.accent or C.sub)
+
+    local autoTweenText = "OFF"
+    if CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN then
+        autoTweenText = "TRAINING • " .. tostring(selectedTrainingArea and selectedTrainingArea.Name or "NO AREA")
+    elseif CONFIG.AUTO_TWEEN_NPC_ON_JOIN then
+        autoTweenText = "NPC • " .. tostring(LT.selectedNpcSpot and LT.selectedNpcSpot.Name or "NO NPC")
+    end
+    if LT.safetyPaused and autoTweenText ~= "OFF" then
+        autoTweenText = autoTweenText .. " • PAUSED"
+    elseif CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and ReturnState.SuppressTrainingGuard then
+        autoTweenText = autoTweenText .. " • PAUSED FOR SAVED RETURN"
+    elseif CONFIG.AUTO_TWEEN_TRAINING_ON_JOIN and LT.trainingAreaGuard and LT.trainingAreaGuard.ManualPaused then
+        autoTweenText = autoTweenText .. " • MANUAL PAUSE"
+    elseif autoTweenText ~= "OFF" and ManualTweenState.Active then
+        autoTweenText = autoTweenText .. " • MOVING"
+    elseif autoTweenText ~= "OFF" and LT.trainingAreaGuard and not LT.trainingAreaGuard.ManualPaused then
+        autoTweenText = autoTweenText .. " • GUARDING"
+    end
+    line(5, "AUTO TWEEN  •  " .. autoTweenText, autoTweenText == "OFF" and C.sub or C.accent)
+
+    local movementText = (naturalFlightMode and "NATURAL FLIGHT ON" or "NATURAL FLIGHT OFF")
+        .. " • STRICT SAFE " .. (CONFIG.SAFE_FLIGHT_MODE and "ON" or "OFF")
+    if ManualTweenState.Active and ManualTweenState.TargetName then
+        movementText = movementText .. " • " .. tostring(ManualTweenState.TargetName)
+    end
+    line(6, "MOVEMENT  •  " .. movementText, CONFIG.SAFE_FLIGHT_MODE and C.accent or C.sub)
+
+    local invisText = CONFIG.AUTO_INVISIBLE and (Invis and Invis.Invisible and "ON • ACTIVE" or "ON • REQUESTING") or "OFF"
+    if LT.safetyPaused and CONFIG.AUTO_INVISIBLE then invisText = "ON • PAUSED" end
+    line(7, "INVISIBILITY  •  " .. invisText, CONFIG.AUTO_INVISIBLE and C.accent or C.sub)
+
+    local equipmentOwner = LT.EquipmentLock and LT.EquipmentLock.Owner
+    local equipmentText = equipmentOwner and ("BUSY • " .. tostring(equipmentOwner)) or "IDLE"
+    line(8, "EQUIPMENT CHECK  •  " .. equipmentText, equipmentOwner and Color3.fromRGB(255, 190, 110) or C.sub)
+
+    local autoEquipText = CONFIG.AUTO_EQUIP_TRAINING_TOOLS and "ON" or "OFF"
+    line(9, "AUTO EQUIP TOOLS  •  " .. autoEquipText, CONFIG.AUTO_EQUIP_TRAINING_TOOLS and C.accent or C.sub)
+
+    local weightsText = string.format("FS %s  BT %s  PSY %s  MS %s  JF %s",
+        CONFIG.WEIGHT_SUPPORT_FS and "ON" or "OFF",
+        CONFIG.WEIGHT_SUPPORT_BT and "ON" or "OFF",
+        CONFIG.WEIGHT_SUPPORT_PSY and "ON" or "OFF",
+        CONFIG.WEIGHT_SUPPORT_MS and "ON" or "OFF",
+        CONFIG.WEIGHT_SUPPORT_JF and "ON" or "OFF")
+    line(10, "WEIGHT SUPPORT  •  " .. weightsText, C.accent)
+
+    local health = LT.healthState and LT.healthState.Overall or "CHECKING"
+    local healthColor = health == "HEALTHY" and Color3.fromRGB(120, 220, 155)
+        or (health == "ERROR" and Color3.fromRGB(255, 100, 100) or Color3.fromRGB(255, 190, 110))
+    line(11, "SYSTEM HEALTH  •  " .. tostring(health), healthColor)
+
+    local bt = LT.btRecovery
+    local btText = not CONFIG.BT_HEALTH_RECOVERY_ENABLED and "OFF"
+        or (bt and (bt.Busy and (tostring(bt.Phase) .. " • " .. tostring(bt.TargetArea and bt.TargetArea.Name or "BT"))
+            or (bt.EquipmentWarning and "CHECK EQUIPMENT • " .. tostring(selectedTrainingArea and selectedTrainingArea.Name or "BT")
+                or "ARMED • " .. tostring(selectedTrainingArea and selectedTrainingArea.Group == "BT" and selectedTrainingArea.Name or "SELECT A BT AREA"))) or "INITIALIZING")
+    line(12, "BT HEALTH RECOVERY  •  " .. btText, bt and (bt.Busy or bt.EquipmentWarning) and Color3.fromRGB(255, 190, 110) or (CONFIG.BT_HEALTH_RECOVERY_ENABLED and C.accent or C.sub))
+end
+
 local isMinimized = false
 local activeWindowTween = nil
 local windowSize = UDim2.fromOffset(740, 520)
@@ -4740,6 +6246,8 @@ local function hideMainWindow()
     isMinimized = true
     cancelWindowTween()
     bubble.Visible = true -- make the reopen control available before the animation starts
+    if LT.minimizedStatusHud then LT.minimizedStatusHud.Visible = true end
+    if LT.refreshMinimizedStatus then LT.refreshMinimizedStatus() end
     win.Visible = true
     local closing = TweenService:Create(win, TWEEN_MED, {
         Size = UDim2.fromOffset(0, 0),
@@ -4773,6 +6281,7 @@ local function showMainWindow()
         if activeWindowTween == opening then activeWindowTween = nil end
         if playbackState == Enum.PlaybackState.Completed and isCurrent() and not isMinimized then
             bubble.Visible = false
+            if LT.minimizedStatusHud then LT.minimizedStatusHud.Visible = false end
         end
     end)
     opening:Play()
@@ -4780,6 +6289,15 @@ end
 
 minButton.Activated:Connect(hideMainWindow)
 bubble.Activated:Connect(showMainWindow)
+task.spawn(function()
+    while isCurrent() and reopenGui.Parent do
+        if isMinimized and LT.refreshMinimizedStatus then
+            local okHud, hudError = pcall(LT.refreshMinimizedStatus)
+            if not okHud then warn("[Lucifer's Thrall] Minimized status refresh failed: " .. tostring(hudError)) end
+        end
+        task.wait(0.5)
+    end
+end)
 track(UserInputService.InputBegan:Connect(function(input, gameProcessed)
     if gameProcessed or not isCurrent() or UserInputService:GetFocusedTextBox() then return end
     if input.KeyCode == Enum.KeyCode.RightControl then
@@ -4801,11 +6319,23 @@ end)
 -- Safe cleanup if the UI is destroyed or the script is re-executed.
 gui.Destroying:Connect(function()
     LT.safetyPaused = true
+    if LT.btRecovery then
+        LT.btRecovery.CancelRequested = true
+        LT.btRecovery.WorkerSerial += 1
+        LT.btRecovery.Busy = false
+        LT.btRecovery.WorkerRunning = false
+        LT.btRecovery.Phase = "SHUTDOWN"
+        LT.btRecovery.Status = "Script unloaded"
+    end
     if LT.trainingAreaGuard then LT.trainingAreaGuard.Paused = true end
     if stopSelectedAreaTween then stopSelectedAreaTween("Script unloaded.", true) end
     if genv.RYU_NEARBY_STOP_MOVEMENT then genv.RYU_NEARBY_STOP_MOVEMENT = nil end
     if not LT.TransferLock.InFlight then LT.clearTransferLock() end
     ReturnState.Cancelled = true
+    ReturnState.CancelRequested = true
+    ReturnState.WorkerSerial += 1
+    ReturnState.WorkerRunning = false
+    ReturnState.PendingPosition = nil
     if ReturnState.Tween then pcall(function() ReturnState.Tween:Cancel() end) end
     if genv.RYU_NEARBY_GUI == gui then genv.RYU_NEARBY_GUI = nil end
     if genv.RYU_NEARBY_REOPEN_GUI == reopenGui then genv.RYU_NEARBY_REOPEN_GUI = nil end
